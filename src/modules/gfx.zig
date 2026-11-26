@@ -655,6 +655,8 @@ pub const lua_api = .{
     .screenshot = screenshot,
     .to_virtual = toVirtual,
     .view = view,
+    .ui_begin = uiBegin,
+    .ui_end = uiEnd,
 };
 
 pub const lua_docs = .{
@@ -704,6 +706,8 @@ pub const lua_docs = .{
     .screenshot = .{ "path: string", "boolean", "Save the current frame as PNG into the save directory: the virtual-resolution canvas, or the canvas scaled to the window (text included) with conf.hires_text." },
     .to_virtual = .{ "sx: number, sy: number", "number, number", "Convert window coordinates to virtual coordinates." },
     .view = .{ "", "number, number, number, number", "Where the game canvas sits in the window: x, y, scale_x, scale_y (for overlays drawn in window space)." },
+    .ui_begin = .{ "", "", "In moon.overlay: draw in canvas coordinates straight to the window, above the canvas and its text (menus, HUD), with sharp text. End with ui_end()." },
+    .ui_end = .{ "", "", "End ui_begin()." },
 };
 
 // ---------------------------------------------------------------- resources
@@ -1034,6 +1038,13 @@ fn clip(x: ?f32, y: ?f32, w: ?f32, h: ?f32) void {
     if (clip_active) rl.endScissorMode();
     clip_active = false;
     if (x == null) return;
+    if (ui_mode) {
+        // the scissor works in window pixels
+        rl.beginScissorMode(@intFromFloat(@floor(view_x + x.? * view_sx)), @intFromFloat(@floor(view_y + (y orelse 0) * view_sy)), @intFromFloat(@ceil((w orelse 0) * view_sx)), @intFromFloat(@ceil((h orelse 0) * view_sy)));
+        clip_active = true;
+        clip_rect = .{ @floor(x.?), @floor(y orelse 0), @ceil(w orelse 0), @ceil(h orelse 0) };
+        return;
+    }
     rl.beginScissorMode(@intFromFloat(@floor(x.?)), @intFromFloat(@floor(y orelse 0)), @intFromFloat(@ceil(w orelse 0)), @intFromFloat(@ceil(h orelse 0)));
     clip_active = true;
     clip_rect = .{ @floor(x.?), @floor(y orelse 0), @ceil(w orelse 0), @ceil(h orelse 0) };
@@ -1242,10 +1253,11 @@ fn toZ(alloc: std.mem.Allocator, lines: []const []const u8) ![]const [:0]const u
 
 /// Draw wrapped lines with glyphs baked at exactly `size` px, aligned inside `box`, with an optional
 /// outline `ow` px thick.
-fn drawLines(rf: *font.FontObj, lines: []const [:0]const u8, x: f32, y: f32, size: f32, lh: f32, al: Align, box: f32, col: Color, outline: ?Color, ow: f32) void {
+fn drawLines(rf: *font.FontObj, lines: []const [:0]const u8, x: f32, y: f32, size: f32, lh: f32, al: Align, box: f32, col: Color, outline: ?Color, ow: f32, k: f32) void {
     const spacing = font.spacingFor(rf, size);
     for (lines, 0..) |z, i| {
-        const f = rf.fontFor(z, size);
+        // k > 1 (ui layer): rasterize at size*k; the current transform scales the quads back up
+        const f = rf.fontFor(z, size * k);
         var lx = x;
         if (al != .left) {
             const w = rl.measureTextEx(f, z, size, spacing).x;
@@ -1255,10 +1267,10 @@ fn drawLines(rf: *font.FontObj, lines: []const [:0]const u8, x: f32, y: f32, siz
                 .left => x,
             };
         }
-        const px = @round(lx);
-        const py = @round(y + lh * @as(f32, @floatFromInt(i)));
+        const px = @round(lx * k) / k;
+        const py = @round((y + lh * @as(f32, @floatFromInt(i))) * k) / k;
         if (outline) |oc| {
-            const o = @max(1, @round(ow));
+            const o = @max(1, @round(ow * k)) / k;
             for (outline_dirs) |d| rl.drawTextEx(f, z, .{ .x = px + d[0] * o, .y = py + d[1] * o }, size, spacing, oc);
         }
         rl.drawTextEx(f, z, .{ .x = px, .y = py }, size, spacing, col);
@@ -1269,9 +1281,51 @@ fn deferText() bool {
     return engine.conf.hires_text and main_rt != null and target_depth == 0 and !in_overlay;
 }
 
-/// Text measured from Lua matches what will be drawn: at window resolution while it is deferred.
+/// Text measured from Lua matches what will be drawn: at window resolution while it is deferred
+/// (or drawn in the ui layer).
 fn syncTextScale() void {
+    if (ui_mode) {
+        font.measure_scale = if (view_sx > 0) view_sx else 1;
+        return;
+    }
     font.measure_scale = if (engine.conf.hires_text and main_rt != null and target_depth == 0 and !in_overlay and view_sx > 0) view_sx else 1;
+}
+
+// ---------------------------------------------------------------- ui layer
+/// Between ui_begin() and ui_end() (in moon.overlay), drawing uses canvas coordinates but goes
+/// straight to the window, after the canvas and its window-resolution text: menus and HUD drawn
+/// there cover everything below them, and their text is sharp.
+var ui_mode = false;
+
+fn uiScale() f32 {
+    return if (ui_mode) view_sx * xf.scaleFactor() else 1;
+}
+
+fn uiBegin() !void {
+    if (!engine.canDraw()) return;
+    if (!in_overlay) return bind.fail("gfx.ui_begin: call it from moon.overlay (after the canvas is shown)", .{});
+    if (ui_mode) return;
+    rl.gl.rlDrawRenderBatchActive();
+    rl.gl.rlPushMatrix();
+    rl.gl.rlTranslatef(view_x, view_y, 0);
+    rl.gl.rlScalef(view_sx, view_sy, 1);
+    xf = .{};
+    ui_mode = true;
+    syncTextScale();
+}
+
+fn uiEnd() void {
+    if (!engine.canDraw() or !ui_mode) return;
+    if (clip_active) {
+        rl.endScissorMode();
+        clip_active = false;
+    }
+    while (matrix_depth > 0) : (matrix_depth -= 1) rl.gl.rlPopMatrix();
+    rl.gl.rlDrawRenderBatchActive();
+    rl.gl.rlPopMatrix();
+    ui_mode = false;
+    xf = .{};
+    syncTextScale();
 }
 
 fn deferArena() std.mem.Allocator {
@@ -1320,10 +1374,10 @@ fn flushDeferredText(ox: f32, oy: f32) void {
             rl.gl.rlPushMatrix();
             rl.gl.rlTranslatef(wx, wy, 0);
             rl.gl.rlRotatef(std.math.radiansToDegrees(e.r), 0, 0, 1);
-            drawLines(e.rf, e.lines, 0, 0, e.size, e.lh, e.al, e.box, e.col, e.outline, e.ow);
+            drawLines(e.rf, e.lines, 0, 0, e.size, e.lh, e.al, e.box, e.col, e.outline, e.ow, 1);
             rl.gl.rlPopMatrix();
         } else {
-            drawLines(e.rf, e.lines, wx, wy, e.size, e.lh, e.al, e.box, e.col, e.outline, e.ow);
+            drawLines(e.rf, e.lines, wx, wy, e.size, e.lh, e.al, e.box, e.col, e.outline, e.ow, 1);
         }
     }
     if (clip_on) rl.endScissorMode();
@@ -1363,7 +1417,7 @@ fn print(l: *c.State, text_any: bind.Any, x: f32, y: f32, opts_in: ?PrintOpts) !
     }
     const bx: f32 = if (opts.r != 0) 0 else x;
     const by: f32 = if (opts.r != 0) 0 else y;
-    drawLines(rf, try toZ(arena, lines), bx, by, size, lh, opts.@"align", opts.width orelse 0, col, opts.outline, opts.outline_size orelse 1);
+    drawLines(rf, try toZ(arena, lines), bx, by, size, lh, opts.@"align", opts.width orelse 0, col, opts.outline, opts.outline_size orelse 1, uiScale());
     if (opts.r != 0) rl.gl.rlPopMatrix();
     return lh * @as(f32, @floatFromInt(lines.len));
 }
@@ -1553,7 +1607,6 @@ pub fn endFrame() void {
     const rt = main_rt orelse {
         in_overlay = true;
         syncTextScale();
-        takeScreenshotIfRequested(null);
         return;
     };
     var src_tex = rt.texture;
@@ -1576,24 +1629,9 @@ pub fn endFrame() void {
         }
     }
     const last: ?u32 = if (n > 0) post_chain.items[n - 1] else null;
-    if (engine.conf.hires_text and screenshot_request != null) {
-        // the screenshot must include the window-resolution text: compose the frame offscreen
-        const sw: i32 = @intFromFloat(@round(vw * view_sx));
-        const sh: i32 = @intFromFloat(@round(vh * view_sy));
-        if (rl.loadRenderTexture(sw, sh)) |shot| {
-            rl.beginTextureMode(shot);
-            rl.clearBackground(rl.Color.blank);
-            presentCanvas(src_tex, last, vw, vh, 0, 0);
-            flushDeferredText(0, 0);
-            rl.endTextureMode();
-            takeScreenshotIfRequested(shot.texture);
-            rl.unloadRenderTexture(shot);
-        } else |_| {}
-    }
     presentCanvas(src_tex, last, vw, vh, view_x, view_y);
     flushDeferredText(view_x, view_y);
     in_overlay = true;
-    takeScreenshotIfRequested(rt.texture);
     resetState();
     syncTextScale();
 }
@@ -1628,30 +1666,35 @@ fn bindShaderForPost(idx: u32, vw: f32, vh: f32) void {
     rl.beginShaderMode(e.sh);
 }
 
-fn takeScreenshotIfRequested(src: ?rl.Texture2D) void {
+/// Save the finished frame (canvas, window-resolution text, ui layer and overlays) as shown in the
+/// window, cropped to the game area.
+fn takeScreenshotIfRequested() void {
     const p = screenshot_request orelse return;
     defer {
         engine.gpa.free(p);
         screenshot_request = null;
     }
-    // frames are opaque: drop the canvas alpha (see blitCanvas)
-    if (src) |t| {
-        var img = rl.loadImageFromTexture(t) catch return;
-        defer rl.unloadImage(img);
-        rl.imageFlipVertical(&img);
-        rl.imageFormat(&img, .uncompressed_r8g8b8);
-        _ = exportPng(img, p, screenshot_to_save_dir);
-    } else {
-        var img = rl.loadImageFromScreen() catch return;
-        defer rl.unloadImage(img);
-        rl.imageFormat(&img, .uncompressed_r8g8b8);
-        _ = exportPng(img, p, screenshot_to_save_dir);
+    rl.gl.rlDrawRenderBatchActive();
+    var img = rl.loadImageFromScreen() catch return;
+    defer rl.unloadImage(img);
+    if (main_rt) |rt| {
+        const w: f32 = @floatFromInt(rt.texture.width);
+        const h: f32 = @floatFromInt(rt.texture.height);
+        const crop: rl.Rectangle = .{ .x = view_x, .y = view_y, .width = @round(w * view_sx), .height = @round(h * view_sy) };
+        if (crop.width > 0 and crop.height > 0 and crop.x + crop.width <= @as(f32, @floatFromInt(img.width)) + 0.5 and crop.y + crop.height <= @as(f32, @floatFromInt(img.height)) + 0.5) {
+            rl.imageCrop(&img, crop);
+        }
     }
+    // frames are opaque: drop the alpha channel (see blitCanvas)
+    rl.imageFormat(&img, .uncompressed_r8g8b8);
+    _ = exportPng(img, p, screenshot_to_save_dir);
 }
 
 /// Overlay drawing happens in window coordinates after presentation.
 pub fn endOverlay() void {
     if (!engine.canDraw()) return;
+    uiEnd();
+    takeScreenshotIfRequested();
     if (clip_active) rl.endScissorMode();
     clip_active = false;
     while (matrix_depth > 0) : (matrix_depth -= 1) rl.gl.rlPopMatrix();

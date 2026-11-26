@@ -63,6 +63,7 @@ fn loadConf(l: *c.State) void {
 // ---------------------------------------------------------------- lifecycle
 fn saveRootPath() []const u8 {
     if (engine.is_web) return "/save";
+    if (engine.run_opts.save_dir) |d| return d;
     if (engine.headless and engine.run_opts.test_dir != null) return ".moon-test-save";
     if (engine.getEnv("APPDATA")) |appdata| {
         return std.fmt.allocPrint(engine.arena, "{s}/moon2d/{s}", .{ appdata, engine.conf.identity }) catch "save";

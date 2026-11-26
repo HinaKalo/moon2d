@@ -24,6 +24,9 @@ end
 zig build run -- examples/platformer
 ```
 
+Or start from folders, without main.lua (`moon2d new mygame`): scenes, prefabs and levels are files,
+and the title screen, pause menu, settings, rebinding, save slots and game over are built in.
+
 ## Features
 
 | Area | What you get |
@@ -38,6 +41,7 @@ zig build run -- examples/platformer
 | Effects | Particle emitters, 2D lights with shadows, camera shake/zoom/follow, scene transitions |
 | Action & hit feel | Frame-data movesets with hit/cancel windows, i-frames, armor and root motion, input buffer and a priority move graph (`moon.action`); hitstop, slow motion, hit flash, view kick/zoom, impact frames, damage popups, afterimages (`moon.feel`) |
 | Game structure | Scenes, ECS, timers and coroutine scripts, tweens, events, classes, undo/redo, cutscenes |
+| App framework | `moon.app` runs a game from folders (scenes/, entities/, levels/, data/, assets/) with no main.lua; entities as plain data with prefabs, components, systems, collision bodies, sprites/animations and save/load/snapshot/hash (`moon.world`); text, LDtk and Tiled levels (`moon.level`); assets by key (`moon.assets`); built-in title, pause, settings, rebinding, save slots, game over and credits screens (`moon.screens`) drawn in a sharp UI layer; prefs, controls, HUD pieces, one-shot effects; `moon2d new` / `moon2d gen` |
 | Narrative | Dialogue graphs with conditions/actions, story blackboard with arcs, localization with plurals, typewriter dialogue box |
 | Data & saves | JSON, deterministic binary encoding with deep copy/equal/diff/patch and stable hashes (`moon.pack`), data tables with schema/reference validation, atomic checksummed saves with backup and migrations, settings |
 | Online | Asynchronous HTTP(S) requests (`moon.http`; worker threads on desktop, fetch on the web; responses recorded for replays), `wait.await` in coroutine scripts |
@@ -59,12 +63,14 @@ fetched by `zig build`.
 | `zig build web -Dtarget=wasm32-emscripten -Dgame=<dir> -Doptimize=ReleaseSmall` | `zig-out/web/<game>/index.html` |
 | `zig build web-smoke -Dtarget=wasm32-emscripten -Dgame=<dir>` | run the wasm build headless under Node (CI) |
 | `zig build web-check -Dtarget=wasm32-emscripten` | verify Lua error handling inside wasm |
+| `moon2d new <dir> [blank\|platformer]` | create a game from a template (no main.lua) |
+| `moon2d gen <scene\|entity\|system\|ui\|data\|level> <name> [--game dir]` | add a skeleton file |
 
 The web build needs the Emscripten SDK once (≈1 GB, kept inside `zig-pkg/`):
 `cd zig-pkg/N-V-__8AAJl1DwBezhYo_VE6f53mPVm00R-Fk28NPW7P14EQ && python emsdk.py install 4.0.9 && python emsdk.py activate 4.0.9`.
 
 Command-line options of `moon2d`: `--headless`, `--frames N`, `--screenshot out.png`,
-`--record f.rec`, `--replay f.rec`, `--mount dir` (extra read-only mount, repeatable), `--test dir`,
+`--record f.rec`, `--replay f.rec`, `--mount dir` (extra read-only mount, repeatable), `--save-dir dir`, `--test dir`,
 `--pack dir out.exe`, `--gen-types dir`.
 
 ## Examples
@@ -72,6 +78,7 @@ Command-line options of `moon2d`: `--headless`, `--frames N`, `--screenshot out.
 | Folder | Genre | Shows |
 |---|---|---|
 | `examples/hello` | — | the smallest game |
+| `examples/starter` | platformer | no main.lua: `moon.app` folders, prefabs, a text level, built-in menus and saves |
 | `examples/platformer` | platformer | LDtk level, `moon.platformer` controller, triggers, animation, particles, camera, scenes |
 | `examples/shmup` | vertical shooter | sprite batches, bullet patterns as coroutines, boss, bloom/CRT post effects |
 | `examples/topdown_rpg` | RPG | dialogue + story conditions, quest, EN/中文 localization, day/night lights, saves, UI menu |

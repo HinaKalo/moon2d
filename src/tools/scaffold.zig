@@ -1,0 +1,240 @@
+//! `moon2d new <dir> [template]` creates a game folder from a built-in template;
+//! `moon2d gen <kind> <name> [--game dir]` adds a skeleton file (scene, entity, system, ui, data,
+//! level) in the right folder. Templates live in src/templates/<name>/ and are embedded here;
+//! "{{title}}" and "{{identity}}" in them are replaced.
+const std = @import("std");
+const engine = @import("../core/engine.zig");
+const log = @import("../core/log.zig");
+
+const File = struct { path: []const u8, data: []const u8 };
+const Template = struct { name: []const u8, about: []const u8, files: []const File };
+
+pub const templates = [_]Template{
+    .{ .name = "blank", .about = "top-down movement in a walled room: the smallest moon.app game", .files = &.{
+        .{ .path = "conf.lua", .data = @embedFile("../templates/blank/conf.lua") },
+        .{ .path = "scenes/play.lua", .data = @embedFile("../templates/blank/scenes/play.lua") },
+        .{ .path = "entities/player.lua", .data = @embedFile("../templates/blank/entities/player.lua") },
+        .{ .path = "levels/start.lua", .data = @embedFile("../templates/blank/levels/start.lua") },
+    } },
+    .{ .name = "platformer", .about = "side view: gravity, jumping, one-way platforms, pickups, an enemy, game over / victory", .files = &.{
+        .{ .path = "conf.lua", .data = @embedFile("../templates/platformer/conf.lua") },
+        .{ .path = "components.lua", .data = @embedFile("../templates/platformer/components.lua") },
+        .{ .path = "scenes/play.lua", .data = @embedFile("../templates/platformer/scenes/play.lua") },
+        .{ .path = "entities/player.lua", .data = @embedFile("../templates/platformer/entities/player.lua") },
+        .{ .path = "entities/coin.lua", .data = @embedFile("../templates/platformer/entities/coin.lua") },
+        .{ .path = "entities/slime.lua", .data = @embedFile("../templates/platformer/entities/slime.lua") },
+        .{ .path = "levels/garden.lua", .data = @embedFile("../templates/platformer/levels/garden.lua") },
+    } },
+};
+
+fn findTemplate(name: []const u8) ?Template {
+    for (templates) |t| if (std.mem.eql(u8, t.name, name)) return t;
+    return null;
+}
+
+fn listTemplates() void {
+    log.info("templates:", .{});
+    for (templates) |t| log.info("  {s: <12} {s}", .{ t.name, t.about });
+}
+
+fn substitute(a: std.mem.Allocator, data: []const u8, title: []const u8, identity: []const u8) ![]u8 {
+    const t1 = try std.mem.replaceOwned(u8, a, data, "{{title}}", title);
+    defer a.free(t1);
+    return std.mem.replaceOwned(u8, a, t1, "{{identity}}", identity);
+}
+
+fn writeNew(dir: std.Io.Dir, path: []const u8, data: []const u8) !void {
+    const io = engine.io;
+    if (std.fs.path.dirname(path)) |parent| try dir.createDirPath(io, parent);
+    if (dir.statFile(io, path, .{})) |_| {
+        log.err("{s} already exists; not overwriting", .{path});
+        return error.Exists;
+    } else |_| {}
+    try dir.writeFile(io, .{ .sub_path = path, .data = data });
+}
+
+/// moon2d new <dir> [template]
+pub fn newGame(path: []const u8, template_name: ?[]const u8) u8 {
+    const io = engine.io;
+    const a = engine.gpa;
+    const t = findTemplate(template_name orelse "blank") orelse {
+        log.err("unknown template '{s}'", .{template_name.?});
+        listTemplates();
+        return 1;
+    };
+    const cwd = std.Io.Dir.cwd();
+    if (cwd.openDir(io, path, .{ .iterate = true })) |existing| {
+        var d = existing;
+        defer d.close(io);
+        var it = d.iterate();
+        if ((it.next(io) catch null) != null) {
+            log.err("'{s}' exists and is not empty", .{path});
+            return 1;
+        }
+    } else |_| {}
+    cwd.createDirPath(io, path) catch |e| {
+        log.err("cannot create '{s}': {s}", .{ path, @errorName(e) });
+        return 1;
+    };
+    var dir = cwd.openDir(io, path, .{}) catch return 1;
+    defer dir.close(io);
+
+    // title from the folder name: "my_game" -> "My Game"
+    const base = std.fs.path.basename(path);
+    var title: std.ArrayList(u8) = .empty;
+    defer title.deinit(a);
+    var up = true;
+    for (base) |ch| {
+        if (ch == '_' or ch == '-' or ch == ' ') {
+            title.append(a, ' ') catch return 1;
+            up = true;
+        } else {
+            title.append(a, if (up) std.ascii.toUpper(ch) else ch) catch return 1;
+            up = false;
+        }
+    }
+    var ident: std.ArrayList(u8) = .empty;
+    defer ident.deinit(a);
+    for (base) |ch| ident.append(a, if (std.ascii.isAlphanumeric(ch)) std.ascii.toLower(ch) else '-') catch return 1;
+
+    for (t.files) |f| {
+        const data = substitute(a, f.data, title.items, ident.items) catch return 1;
+        defer a.free(data);
+        writeNew(dir, f.path, data) catch return 1;
+    }
+    log.info("created {s} from the '{s}' template", .{ path, t.name });
+    log.info("run it:  moon2d {s}", .{path});
+    return 0;
+}
+
+// ---------------------------------------------------------------- gen
+
+const Skeleton = struct { kind: []const u8, dir: []const u8, text: []const u8 };
+
+const skeletons = [_]Skeleton{
+    .{ .kind = "scene", .dir = "scenes", .text =
+    \\-- Scene "{{name}}": moon.app.go("{{name}}") opens it. Each visit gets a fresh self.
+    \\return {
+    \\  world = true,                 -- self.world (moon.world), updated and drawn for you
+    \\  -- level = "{{name}}",         -- levels/{{name}}.lua|.ldtk|.tmj into the world
+    \\  camera = { follow = "player" },
+    \\  background = 0x1d2b53ff,
+    \\
+    \\  load = function(self, args)
+    \\  end,
+    \\
+    \\  update = function(self, dt)
+    \\  end,
+    \\
+    \\  hud = function(self)
+    \\  end,
+    \\}
+    \\
+    },
+    .{ .kind = "entity", .dir = "entities", .text =
+    \\-- Prefab "{{name}}": self.world:spawn("{{name}}", { x = 0, y = 0 }), or put it in a level legend.
+    \\return {
+    \\  tags = { "{{name}}" },
+    \\  shape = { w = 12, h = 12, color = 0x41a6f6ff },   -- replace with sprite = "assets key"
+    \\  body = { w = 12, h = 12 },                       -- collision box (feet at x, y)
+    \\
+    \\  on_spawn = function(e)
+    \\  end,
+    \\
+    \\  update = function(e, dt)
+    \\  end,
+    \\
+    \\  on_collide = function(e, other, hit)
+    \\  end,
+    \\}
+    \\
+    },
+    .{ .kind = "system", .dir = "systems", .text =
+    \\-- System "{{name}}": runs every tick for each entity that has all the components.
+    \\return {
+    \\  components = { "vel" },
+    \\  order = 0,
+    \\  update = function(e, dt, world)
+    \\  end,
+    \\}
+    \\
+    },
+    .{ .kind = "ui", .dir = "ui", .text =
+    \\-- Screen "{{name}}" (replaces a built-in screen of the same name): moon.app.push("{{name}}").
+    \\return {
+    \\  modal = true,
+    \\  update = function(self, dt)
+    \\    if moon.ui.back() then moon.app.back() end
+    \\  end,
+    \\  ui = function(self)
+    \\    local ui = moon.ui
+    \\    ui.begin()
+    \\    ui.panel(80, 40, 160)
+    \\    ui.label("{{name}}")
+    \\    if ui.button("Back") then moon.app.back() end
+    \\    ui.end_panel()
+    \\    ui.finish()
+    \\  end,
+    \\}
+    \\
+    },
+    .{ .kind = "data", .dir = "data", .text =
+    \\-- Data table "{{name}}": moon.app.data.{{name}}[id] (rows keyed by id).
+    \\return {
+    \\  { id = "example", name = "Example" },
+    \\}
+    \\
+    },
+    .{ .kind = "level", .dir = "levels", .text =
+    \\-- Level "{{name}}": scene field level = "{{name}}".
+    \\return {
+    \\  tile = 16,
+    \\  legend = { ["#"] = "wall", P = "player" },
+    \\  map = {
+    \\    "####################",
+    \\    "#                  #",
+    \\    "#  P               #",
+    \\    "#                  #",
+    \\    "####################",
+    \\  },
+    \\}
+    \\
+    },
+};
+
+/// moon2d gen <kind> <name> [--game dir]
+pub fn gen(kind: []const u8, name: []const u8, game_dir: []const u8) u8 {
+    const a = engine.gpa;
+    const sk = for (skeletons) |s| {
+        if (std.mem.eql(u8, s.kind, kind)) break s;
+    } else {
+        log.err("unknown kind '{s}' (scene, entity, system, ui, data, level)", .{kind});
+        return 1;
+    };
+    for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') {
+        log.err("name '{s}': use letters, digits and _", .{name});
+        return 1;
+    };
+    const cwd = std.Io.Dir.cwd();
+    var dir = cwd.openDir(engine.io, game_dir, .{}) catch |e| {
+        log.err("cannot open game folder '{s}': {s}", .{ game_dir, @errorName(e) });
+        return 1;
+    };
+    defer dir.close(engine.io);
+    const text = std.mem.replaceOwned(u8, a, sk.text, "{{name}}", name) catch return 1;
+    defer a.free(text);
+    var buf: [256]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "{s}/{s}.lua", .{ sk.dir, name }) catch return 1;
+    writeNew(dir, path, text) catch return 1;
+    log.info("created {s}/{s}", .{ game_dir, path });
+    return 0;
+}
+
+test "templates substitute names" {
+    const a = std.testing.allocator;
+    const out = try substitute(a, "t={{title}} i={{identity}} t={{title}}", "My Game", "my-game");
+    defer a.free(out);
+    try std.testing.expectEqualStrings("t=My Game i=my-game t=My Game", out);
+    try std.testing.expect(findTemplate("blank") != null);
+    try std.testing.expect(findTemplate("nope") == null);
+}

@@ -86,6 +86,7 @@ pub const RunOptions = struct {
     record: ?[]const u8 = null,
     replay: ?[]const u8 = null,
     test_dir: ?[]const u8 = null,
+    save_dir: ?[]const u8 = null,
     args: []const []const u8 = &.{},
 };
 pub var run_opts: RunOptions = .{};

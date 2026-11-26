@@ -87,6 +87,8 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `screenshot` | `path: string` | `boolean` | Save the current frame as PNG into the save directory: the virtual-resolution canvas, or the canvas scaled to the window (text included) with conf.hires_text. |
 | `to_virtual` | `sx: number, sy: number` | `number, number` | Convert window coordinates to virtual coordinates. |
 | `view` | `` | `number, number, number, number` | Where the game canvas sits in the window: x, y, scale_x, scale_y (for overlays drawn in window space). |
+| `ui_begin` | `` | `` | In moon.overlay: draw in canvas coordinates straight to the window, above the canvas and its text (menus, HUD), with sharp text. End with ui_end(). |
+| `ui_end` | `` | `` | End ui_begin(). |
 
 ### moon.Image
 
@@ -357,6 +359,9 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `:line_of_sight` | `x1: integer, y1: integer, x2: integer, y2: integer` | `boolean` | No wall cell strictly between the two cells. |
 | `:neighbors` | `x: integer, y: integer` | `{x: integer, y: integer}[]` | Passable neighbors (respects topology). |
 | `:distance` | `x1: integer, y1: integer, x2: integer, y2: integer` | `number` | Grid distance ignoring walls (Manhattan / octile / hex). |
+| `:block` | `x: integer, y: integer, on?: boolean` | `` | Mark a cell blocked by something that moves (a unit, a crate) on top of its static cost; on = false unblocks. Static costs stay untouched. |
+| `:blocked` | `x: integer, y: integer` | `boolean` | A dynamic blocker sits on the cell. |
+| `:clear_blocks` | `` | `` | Remove every dynamic blocker (e.g. before marking this turn's units). |
 
 ### moon.Flow
 
@@ -377,7 +382,7 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 
 | method | params | returns | description |
 |---|---|---|---|
-| `:emit` | `n: integer, x?: number, y?: number` | `` | Spawn a burst of n particles (at the emitter position by default). |
+| `:emit` | `n: integer, x?: number, y?: number, angle?: number, spread?: number` | `` | Spawn a burst of n particles (at the emitter position by default); angle/spread override the emitter's direction for this burst only. |
 | `:update` | `dt: number` | `` | Advance the simulation (spawns continuously while started). |
 | `:draw` | `` | `` | Draw particles (tinted by the current color). |
 | `:move_to` | `x: number, y: number` | `` | Move the emitter (new particles spawn here). |
@@ -426,33 +431,42 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 
 Loaded on first use as `moon.<name>`. Sources (usage notes at the top of each file) live in `src/runtime/moon/` and are exported to `docs/runtime/moon/` for editor completion.
 
-- `moon.bt`
 - `moon.ui`
-- `moon.bgm`
-- `moon.vec`
-- `moon.fsm`
+- `moon.bt`
 - `moon.ecs`
-- `moon.post`
-- `moon.anim`
+- `moon.vec`
+- `moon.app`
+- `moon.bgm`
+- `moon.hud`
+- `moon.fsm`
+- `moon.save`
 - `moon.boot`
+- `moon.anim`
 - `moon.util`
 - `moon.data`
 - `moon.undo`
 - `moon.test`
-- `moon.feel`
-- `moon.save`
+- `moon.post`
 - `moon.grid`
-- `moon.scene`
+- `moon.feel`
 - `moon.story`
 - `moon.event`
+- `moon.level`
+- `moon.prefs`
+- `moon.scene`
 - `moon.timer`
 - `moon.tween`
 - `moon.debug`
 - `moon.class`
-- `moon.locale`
+- `moon.world`
 - `moon.action`
 - `moon.camera`
+- `moon.locale`
+- `moon.assets`
 - `moon.inspect`
-- `moon.cutscene`
+- `moon.effects`
+- `moon.screens`
+- `moon.controls`
 - `moon.dialogue`
+- `moon.cutscene`
 - `moon.platformer`

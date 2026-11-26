@@ -314,8 +314,10 @@ function M.slider(text, value, lo, hi, opts)
   local p = (value - lo) / (hi - lo)
   g.set_color(t.accent)
   g.rect("fill", x + 1, y + 1, math.max(0, (w - 2) * p), h - 2, t.radius)
+  -- opts.format: a string.format pattern, or a function(value) -> text
   local fmt = opts.format or (opts.step and opts.step >= 1 and "%d" or "%.2f")
-  text_at(text .. ": " .. string.format(fmt, value), x, y, w, h, "center")
+  local shown = type(fmt) == "function" and fmt(value) or string.format(fmt, value)
+  text_at(text .. ": " .. shown, x, y, w, h, "center")
   return value
 end
 

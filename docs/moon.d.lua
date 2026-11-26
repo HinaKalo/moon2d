@@ -405,6 +405,12 @@ function moon.gfx.to_virtual(sx, sy) end
 ---@return number, number, number, number
 function moon.gfx.view() end
 
+---In moon.overlay: draw in canvas coordinates straight to the window, above the canvas and its text (menus, HUD), with sharp text. End with ui_end().
+function moon.gfx.ui_begin() end
+
+---End ui_begin().
+function moon.gfx.ui_end() end
+
 ---@class moon.Image
 local Image = {}
 
@@ -1365,6 +1371,21 @@ function Grid:neighbors(x, y) end
 ---@return number
 function Grid:distance(x1, y1, x2, y2) end
 
+---Mark a cell blocked by something that moves (a unit, a crate) on top of its static cost; on = false unblocks. Static costs stay untouched.
+---@param x integer
+---@param y integer
+---@param on? boolean
+function Grid:block(x, y, on) end
+
+---A dynamic blocker sits on the cell.
+---@param x integer
+---@param y integer
+---@return boolean
+function Grid:blocked(x, y) end
+
+---Remove every dynamic blocker (e.g. before marking this turn's units).
+function Grid:clear_blocks() end
+
 ---@class moon.Flow
 local Flow = {}
 
@@ -1402,11 +1423,13 @@ function moon.fx.lights(opts) end
 ---@class moon.Emitter
 local Emitter = {}
 
----Spawn a burst of n particles (at the emitter position by default).
+---Spawn a burst of n particles (at the emitter position by default); angle/spread override the emitter's direction for this burst only.
 ---@param n integer
 ---@param x? number
 ---@param y? number
-function Emitter:emit(n, x, y) end
+---@param angle? number
+---@param spread? number
+function Emitter:emit(n, x, y, angle, spread) end
 
 ---Advance the simulation (spawns continuously while started).
 ---@param dt number
@@ -1552,32 +1575,41 @@ function moon.http.post(url, body, callback) end
 function moon.http.pending() end
 
 -- Lua runtime modules (sources exported to ./runtime for LuaLS)
-moon.bt = require("moon.bt")
 moon.ui = require("moon.ui")
-moon.bgm = require("moon.bgm")
-moon.vec = require("moon.vec")
-moon.fsm = require("moon.fsm")
+moon.bt = require("moon.bt")
 moon.ecs = require("moon.ecs")
-moon.post = require("moon.post")
+moon.vec = require("moon.vec")
+moon.app = require("moon.app")
+moon.bgm = require("moon.bgm")
+moon.hud = require("moon.hud")
+moon.fsm = require("moon.fsm")
+moon.save = require("moon.save")
 moon.anim = require("moon.anim")
 moon.util = require("moon.util")
 moon.data = require("moon.data")
 moon.undo = require("moon.undo")
 moon.test = require("moon.test")
-moon.feel = require("moon.feel")
-moon.save = require("moon.save")
+moon.post = require("moon.post")
 moon.grid = require("moon.grid")
-moon.scene = require("moon.scene")
+moon.feel = require("moon.feel")
 moon.story = require("moon.story")
 moon.event = require("moon.event")
+moon.level = require("moon.level")
+moon.prefs = require("moon.prefs")
+moon.scene = require("moon.scene")
 moon.timer = require("moon.timer")
 moon.tween = require("moon.tween")
 moon.debug = require("moon.debug")
 moon.class = require("moon.class")
-moon.locale = require("moon.locale")
+moon.world = require("moon.world")
 moon.action = require("moon.action")
 moon.camera = require("moon.camera")
+moon.locale = require("moon.locale")
+moon.assets = require("moon.assets")
 moon.inspect = require("moon.inspect")
-moon.cutscene = require("moon.cutscene")
+moon.effects = require("moon.effects")
+moon.screens = require("moon.screens")
+moon.controls = require("moon.controls")
 moon.dialogue = require("moon.dialogue")
+moon.cutscene = require("moon.cutscene")
 moon.platformer = require("moon.platformer")

@@ -12,6 +12,24 @@ const std = @import("std");
 const Io = std.Io;
 const Dir = Io.Dir;
 const util = @import("util.zig");
+const is_emscripten = @import("builtin").os.tag == .emscripten;
+
+extern fn emscripten_run_script_string(script: [*:0]const u8) [*:0]const u8;
+
+/// Directory listing through Emscripten's JS file system (Zig's directory iterator does not work
+/// there). Returns one "d<name>" or "f<name>" line per entry, or null when the directory does not
+/// exist.
+fn webListDir(alloc: std.mem.Allocator, full_path: []const u8) ?[]const u8 {
+    if (!is_emscripten) return null;
+    for (full_path) |ch| if (ch == '\'' or ch == '\\' or ch < 0x20) return null;
+    const script = std.fmt.allocPrintSentinel(alloc,
+        \\(function(){{try{{var p='{s}';return FS.readdir(p).filter(function(n){{return n!=='.'&&n!=='..'}}).map(function(n){{return (FS.isDir(FS.stat(p+'/'+n).mode)?'d':'f')+n}}).join('\n')}}catch(e){{return '\x01'}}}})()
+    , .{full_path}, 0) catch return null;
+    defer alloc.free(script);
+    const out = std.mem.span(emscripten_run_script_string(script.ptr));
+    if (out.len == 1 and out[0] == 1) return null;
+    return alloc.dupe(u8, out) catch null;
+}
 
 pub const pak_magic = "MPAK";
 pub const fuse_magic = "MPAKEND!";
@@ -197,6 +215,20 @@ pub const Vfs = struct {
         errdefer out.deinit(alloc);
         for (self.mounts.items) |m| switch (m) {
             .dir => |d| {
+                if (is_emscripten) {
+                    const full = if (path.len == 0) try alloc.dupe(u8, d.root) else try std.fmt.allocPrint(alloc, "{s}/{s}", .{ d.root, path });
+                    defer alloc.free(full);
+                    const text = webListDir(alloc, full) orelse continue;
+                    defer alloc.free(text);
+                    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+                    while (lines.next()) |ln| {
+                        if (ln.len < 2 or seen.contains(ln[1..])) continue;
+                        const name = try alloc.dupe(u8, ln[1..]);
+                        try seen.put(alloc, name, true);
+                        try out.append(alloc, .{ .name = name, .is_dir = ln[0] == 'd' });
+                    }
+                    continue;
+                }
                 var sub = (if (path.len == 0) d.handle.openDir(self.io, ".", .{ .iterate = true }) else d.handle.openDir(self.io, path, .{ .iterate = true })) catch continue;
                 defer sub.close(self.io);
                 var it = sub.iterate();

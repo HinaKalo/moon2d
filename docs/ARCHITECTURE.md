@@ -120,6 +120,18 @@ thread-local, and the shared parts (log ring, file watching, the string arena) a
 Lua VMs can run on several threads (server rooms); `src/lua/vm_threads_test.zig` checks that 64 VMs on
 8 threads compute what one VM computes.
 
+## The app layer
+
+`src/runtime/moon/boot.lua` loads conf.lua into `moon.conf`, then requires main.lua if there is one;
+without main.lua (or with `conf.app = true`) it calls `moon.app.boot()`, which reads the folders
+(entities, systems, components, data, locale, theme), indexes assets/, binds the default controls,
+applies saved settings and opens the title screen. Each scene visit is an instance of its
+definition wrapped in a `moon.scene` entry, so the scene stack, transitions and pausing are the
+existing ones. Scenes draw the world in the canvas; `ui(self)` of every visible scene, and HUD
+messages, are drawn in the overlay between `gfx.ui_begin()` and `gfx.ui_end()`: canvas coordinates,
+window resolution, above the canvas and its hi-res text. Before a hot reload, `app.persist()` puts
+the gameplay scene and its world into `moon.state`, and the next boot enters it again.
+
 ## Plain data (`moon.pack`)
 
 `moon.pack` encodes Lua values as deterministic MessagePack (sorted map keys, floats kept apart from

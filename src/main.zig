@@ -1,6 +1,8 @@
 //! moon2d — a pure-code 2D game runtime: raylib for the platform, Lua 5.4 for the game.
 //!
 //!   moon2d [game_dir|game.pak] [options] [-- game args...]
+//!   moon2d new <dir> [template]               create a game (templates: blank, platformer)
+//!   moon2d gen <kind> <name> [--game dir]     add a scene/entity/system/ui/data/level file
 //!
 //!   --headless              no window/audio (scripts, CI)
 //!   --frames N              run N frames then quit (deterministic timing)
@@ -11,12 +13,14 @@
 //!   --pack game_dir out.exe fuse a game directory into a standalone executable
 //!   --gen-types out_dir     write moon.d.lua (LuaLS annotations) and API.md
 //!   --mount dir             mount another directory over the game (mods, shared assets); repeatable
+//!   --save-dir dir          keep saves and settings in dir (tests; default: the user's data folder)
 const std = @import("std");
 const engine = @import("core/engine.zig");
 const log = @import("core/log.zig");
 const app = @import("core/app.zig");
 const vfs_mod = @import("core/vfs.zig");
 const docs = @import("tools/docs.zig");
+const scaffold = @import("tools/scaffold.zig");
 const web = @import("core/web.zig");
 
 comptime {
@@ -42,6 +46,25 @@ pub fn main(init: std.process.Init) u8 {
     }
 
     const argv = init.minimal.args.toSlice(engine.arena) catch return 1;
+
+    // subcommands: moon2d new <dir> [template] / moon2d gen <kind> <name> [--game dir]
+    if (argv.len >= 2 and std.mem.eql(u8, argv[1], "new")) {
+        if (argv.len < 3) {
+            log.err("usage: moon2d new <dir> [template]", .{});
+            for (scaffold.templates) |t| log.info("  {s: <12} {s}", .{ t.name, t.about });
+            return 1;
+        }
+        return scaffold.newGame(argv[2], if (argv.len >= 4) argv[3] else null);
+    }
+    if (argv.len >= 2 and std.mem.eql(u8, argv[1], "gen")) {
+        if (argv.len < 4) {
+            log.err("usage: moon2d gen <scene|entity|system|ui|data|level> <name> [--game dir]", .{});
+            return 1;
+        }
+        const game_dir: []const u8 = if (argv.len >= 6 and std.mem.eql(u8, argv[4], "--game")) argv[5] else ".";
+        return scaffold.gen(argv[2], argv[3], game_dir);
+    }
+
     var opts: engine.RunOptions = .{};
     var game_path: ?[]const u8 = null;
     var extra: std.ArrayList([]const u8) = .empty;
@@ -79,6 +102,8 @@ pub fn main(init: std.process.Init) u8 {
             opts.replay = next(argv, &i, a) orelse return 1;
         } else if (std.mem.eql(u8, a, "--test")) {
             opts.test_dir = next(argv, &i, a) orelse return 1;
+        } else if (std.mem.eql(u8, a, "--save-dir")) {
+            opts.save_dir = next(argv, &i, a) orelse return 1;
         } else if (std.mem.eql(u8, a, "--mount")) {
             const dir = next(argv, &i, a) orelse return 1;
             mounts.append(engine.arena, dir) catch return 1;
@@ -97,7 +122,7 @@ pub fn main(init: std.process.Init) u8 {
             log.info("moon2d {s}", .{engine.version});
             return 0;
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
-            log.info("usage: moon2d [game_dir|game.pak] [--headless] [--frames N] [--screenshot out.png] [--record f] [--replay f] [--test dir] [--mount dir] [--pack dir out.exe] [--gen-types dir] [-- args]", .{});
+            log.info("usage: moon2d [game_dir|game.pak] [--headless] [--frames N] [--screenshot out.png] [--record f] [--replay f] [--test dir] [--mount dir] [--save-dir dir] [--pack dir out.exe] [--gen-types dir] [-- args]", .{});
             return 0;
         } else if (a.len > 0 and a[0] == '-') {
             log.err("unknown option {s}", .{a});
@@ -145,8 +170,9 @@ pub fn main(init: std.process.Init) u8 {
         };
     }
     engine.run_opts = opts;
-    if (!engine.vfs.exists("main.lua")) {
-        log.err("no main.lua in '{s}'", .{opts.game_path});
+    // a game is main.lua, or folders run by moon.app (conf.lua, scenes/...)
+    if (!engine.vfs.exists("main.lua") and !engine.vfs.exists("conf.lua") and !engine.vfs.exists("scenes")) {
+        log.err("no game in '{s}' (expected main.lua, or conf.lua and scenes/)", .{opts.game_path});
         return 1;
     }
     return app.run();

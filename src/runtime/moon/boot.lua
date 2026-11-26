@@ -27,9 +27,37 @@ math.randomseed(moon.seed or 0)
 -- moon.state survives hot reloads (serialized when the VM is replaced).
 moon.state = moon.state or {}
 
+-- conf.lua as a table (the engine reads its own fields natively; games and moon.app read the rest)
+do
+  moon.conf = {}
+  if moon.fs.exists("conf.lua") then
+    local chunk = loadfile("conf.lua")
+    local ok, t = pcall(chunk or function() end)
+    if ok and type(t) == "table" then moon.conf = t end
+  end
+end
+
+-- shortcuts for the world registries: moon.prefab(name, def), moon.component(...), moon.system(...)
+for _, name in ipairs({ "prefab", "component", "system" }) do
+  moon[name] = function(...) return require("moon.world")[name](...) end
+end
+
 local function call(name, ...)
   local f = rawget(moon, name)
   if f then return f(...) end
+end
+
+-- A game is main.lua (callbacks), or folders run by moon.app (no main.lua, or conf.app = true).
+local function start_game(reloading)
+  local has_main = moon.fs.exists("main.lua")
+  if has_main then require("main") end
+  local use_app = not has_main or moon.conf.app == true
+  if use_app then require("moon.app").boot() end
+  if reloading and rawget(moon, "reload") then
+    moon.reload(moon.state)
+  else
+    call("load", moon.sys.args())
+  end
 end
 
 function moon._load()
@@ -39,21 +67,15 @@ function moon._load()
     local ok, restored = pcall(load("return " .. moon._saved_state, "saved_state", "t", {}))
     if ok and type(restored) == "table" then moon.state = restored end
     moon._saved_state = nil
-    require("main")
-    if rawget(moon, "reload") then
-      moon.reload(moon.state)
-    else
-      call("load", moon.sys.args())
-    end
+    start_game(true)
     return
   end
-  require("main")
-  call("load", moon.sys.args())
+  start_game(false)
 end
 
 -- Runtime modules that advance automatically every tick, in this order, once they are loaded
 -- (whether through moon.<name> or require("moon.<name>")).
-local ticked = { "moon.feel", "moon.timer", "moon.tween", "moon.cutscene", "moon.scene" }
+local ticked = { "moon.app", "moon.feel", "moon.timer", "moon.tween", "moon.cutscene", "moon.scene" }
 local loaded = package.loaded
 
 function moon._tick(dt)
@@ -68,6 +90,8 @@ function moon._tick(dt)
 end
 
 function moon._frame(dt)
+  local app = loaded["moon.app"]
+  if app then app.frame(dt) end
   call("frame", dt)
 end
 
@@ -78,6 +102,8 @@ function moon._draw(alpha)
 end
 
 function moon._overlay()
+  local app = loaded["moon.app"]
+  if app then app.overlay() end
   call("overlay")
   local dbg = loaded["moon.debug"]
   if dbg then dbg.overlay() end
@@ -117,5 +143,7 @@ end
 moon._serialize = serialize
 
 function moon._serialize_state()
+  local app = loaded["moon.app"]
+  if app then pcall(app.persist) end
   return serialize(moon.state, {}, 0)
 end

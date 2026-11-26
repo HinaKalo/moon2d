@@ -112,10 +112,20 @@ pub fn build(b: *std.Build) !void {
     // the same simulation must hash the same on every target (run it under web-smoke too)
     const determinism = b.addRunArtifact(exe);
     determinism.addArgs(&.{ "tests/determinism", "--headless", "--frames", "2" });
+    // moon.app end to end: the starter game driven by tests/app_driver
+    const app_test = b.addRunArtifact(exe);
+    app_test.addArgs(&.{ "examples/starter", "--mount", "tests/app_driver", "--headless", "--frames", "3000", "--save-dir", ".moon-test-save/app" });
     const test_step = b.step("test", "Run Zig unit tests and headless Lua tests");
     test_step.dependOn(&run_unit.step);
     test_step.dependOn(&lua_tests.step);
     test_step.dependOn(&determinism.step);
+    test_step.dependOn(&app_test.step);
+    // the `moon2d new` templates are runnable games themselves
+    for ([_][]const u8{ "src/templates/blank", "src/templates/platformer" }) |tpl| {
+        const run_tpl = b.addRunArtifact(exe);
+        run_tpl.addArgs(&.{ tpl, "--headless", "--frames", "120", "--save-dir", ".moon-test-save/templates", "--", "play" });
+        test_step.dependOn(&run_tpl.step);
+    }
 
     // ---------------------------------------------------------------- tooling
     const types_cmd = b.addRunArtifact(exe);

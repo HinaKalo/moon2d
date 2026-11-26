@@ -17,9 +17,18 @@ pub const GridData = struct {
     corner_cut: bool = false,
     /// movement cost to enter a cell; 0 = blocked
     cost: []f32,
+    /// dynamic blockers (units, crates) over the static costs: non-zero = blocked; empty = none yet
+    blocked: []u8 = &.{},
 
     pub fn deinit(self: *GridData) void {
         engine.gpa.free(self.cost);
+        if (self.blocked.len > 0) engine.gpa.free(self.blocked);
+    }
+
+    /// Effective cost of cell i: its static cost, or 0 while something blocks it.
+    pub fn at(self: *const GridData, i: usize) f32 {
+        if (self.blocked.len > 0 and self.blocked[i] != 0) return 0;
+        return self.cost[i];
     }
 
     pub fn inBounds(self: *const GridData, x: i32, y: i32) bool {
@@ -31,7 +40,7 @@ pub const GridData = struct {
     }
 
     pub fn passable(self: *const GridData, x: i32, y: i32) bool {
-        return self.inBounds(x, y) and self.cost[self.index(x, y)] > 0;
+        return self.inBounds(x, y) and self.at(self.index(x, y)) > 0;
     }
 
     pub const Neighbor = struct { x: i32, y: i32, mul: f32 };
@@ -166,7 +175,7 @@ pub const GridData = struct {
             for (nb[0..cnt]) |ne| {
                 const ni = self.index(ne.x, ne.y);
                 if (closed[ni]) continue;
-                const ng = g[cur.i] + self.cost[ni] * ne.mul;
+                const ng = g[cur.i] + self.at(ni) * ne.mul;
                 if (ng > max_cost) continue;
                 if (ng < g[ni]) {
                     g[ni] = ng;
@@ -178,14 +187,14 @@ pub const GridData = struct {
         }
         if (!closed[goal]) return null;
         var len: usize = 0;
-        var at: u32 = @intCast(goal);
-        while (at != start) : (at = from[at]) len += 1;
+        var cell: u32 = @intCast(goal);
+        while (cell != start) : (cell = from[cell]) len += 1;
         const path = try alloc.alloc(u32, len);
-        at = @intCast(goal);
+        cell = @intCast(goal);
         var k = len;
-        while (at != start) : (at = from[at]) {
+        while (cell != start) : (cell = from[cell]) {
             k -= 1;
-            path[k] = at;
+            path[k] = cell;
         }
         return .{ .path = path, .cost = g[goal] };
     }
@@ -208,7 +217,7 @@ pub const GridData = struct {
             for (nb[0..cnt]) |ne| {
                 const ni = self.index(ne.x, ne.y);
                 // for flow fields we step from neighbor into `cur`, so pay the cost of `cur`
-                const nd = dist[cur.i] + self.cost[cur.i] * ne.mul;
+                const nd = dist[cur.i] + self.at(cur.i) * ne.mul;
                 if (nd > max_cost) continue;
                 if (nd < dist[ni]) {
                     dist[ni] = nd;
@@ -263,6 +272,9 @@ pub const Grid = struct {
         .line_of_sight = lineOfSight,
         .neighbors = neighborsLua,
         .distance = distance,
+        .block = block,
+        .blocked = isBlocked,
+        .clear_blocks = clearBlocks,
     };
     pub const lua_docs = .{
         .size = .{ "", "integer, integer", "Columns and rows." },
@@ -277,6 +289,9 @@ pub const Grid = struct {
         .line_of_sight = .{ "x1: integer, y1: integer, x2: integer, y2: integer", "boolean", "No wall cell strictly between the two cells." },
         .neighbors = .{ "x: integer, y: integer", "{x: integer, y: integer}[]", "Passable neighbors (respects topology)." },
         .distance = .{ "x1: integer, y1: integer, x2: integer, y2: integer", "number", "Grid distance ignoring walls (Manhattan / octile / hex)." },
+        .block = .{ "x: integer, y: integer, on?: boolean", "", "Mark a cell blocked by something that moves (a unit, a crate) on top of its static cost; on = false unblocks. Static costs stay untouched." },
+        .blocked = .{ "x: integer, y: integer", "boolean", "A dynamic blocker sits on the cell." },
+        .clear_blocks = .{ "", "", "Remove every dynamic blocker (e.g. before marking this turn's units)." },
     };
 
     fn size(self: *Grid) struct { i32, i32 } {
@@ -289,6 +304,21 @@ pub const Grid = struct {
     fn get(self: *Grid, x: i32, y: i32) f32 {
         if (!self.data.inBounds(x, y)) return 0;
         return self.data.cost[self.data.index(x, y)];
+    }
+    fn block(self: *Grid, x: i32, y: i32, on: ?bool) !void {
+        if (!self.data.inBounds(x, y)) return bind.fail("cell {d},{d} outside {d}x{d}", .{ x, y, self.data.cols, self.data.rows });
+        if (self.data.blocked.len == 0) {
+            self.data.blocked = try engine.gpa.alloc(u8, self.data.cost.len);
+            @memset(self.data.blocked, 0);
+        }
+        self.data.blocked[self.data.index(x, y)] = if (on orelse true) 1 else 0;
+    }
+    fn isBlocked(self: *Grid, x: i32, y: i32) bool {
+        if (!self.data.inBounds(x, y) or self.data.blocked.len == 0) return false;
+        return self.data.blocked[self.data.index(x, y)] != 0;
+    }
+    fn clearBlocks(self: *Grid) void {
+        if (self.data.blocked.len > 0) @memset(self.data.blocked, 0);
     }
     fn fill(self: *Grid, cost: f32) void {
         @memset(self.data.cost, @max(0, cost));
@@ -343,7 +373,10 @@ pub const Grid = struct {
         }
         const fd = try engine.gpa.create(FlowData);
         fd.* = .{ .cols = self.data.cols, .rows = self.data.rows, .dist = try engine.gpa.alloc(f32, self.data.cost.len), .grid = self.data.*, .cost_copy = try engine.gpa.dupe(f32, self.data.cost) };
+        // the field keeps its own copy of the effective costs (blockers included)
+        for (fd.cost_copy, 0..) |*cst, ci| cst.* = self.data.at(ci);
         fd.grid.cost = fd.cost_copy;
+        fd.grid.blocked = &.{};
         try fd.grid.dijkstra(engine.gpa, srcs.items, fd.dist, max_cost orelse std.math.inf(f32));
         return .{ .data = fd };
     }
@@ -366,7 +399,7 @@ pub const Grid = struct {
             const cnt = self.data.neighbors(cx, cy, &nb);
             for (nb[0..cnt]) |ne| {
                 const ni = self.data.index(ne.x, ne.y);
-                const nd = dist[cur.i] + self.data.cost[ni] * ne.mul;
+                const nd = dist[cur.i] + self.data.at(ni) * ne.mul;
                 if (nd > budget + 1e-6 or nd >= dist[ni]) continue;
                 dist[ni] = nd;
                 try open.push(engine.gpa, .{ .f = nd, .h = 0, .i = @intCast(ni) });

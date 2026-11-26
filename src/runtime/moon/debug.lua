@@ -28,6 +28,16 @@ function M.world(w, cam)
   M.worlds[#M.worlds + 1] = { world = w, cam = cam }
 end
 
+---Stop drawing a world registered with M.world.
+function M.unworld(w)
+  for i, e in ipairs(M.worlds) do
+    if e.world == w then
+      table.remove(M.worlds, i)
+      return
+    end
+  end
+end
+
 local function key(k) return moon.input.key_pressed(k) end
 
 local function run_console(code)

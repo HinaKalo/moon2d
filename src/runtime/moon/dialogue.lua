@@ -20,6 +20,11 @@
 --   local line = d:line()   -- {speaker, text, choices = {{text, index}...}} or nil when finished
 --   d:advance()             -- next line (no choices)  /  d:choose(i)
 --
+-- Custom node fields drive presentation through opts.fields: each handler runs when a line node
+-- with that field becomes current:  fields = { bg = function(value, node, runner) show_bg(value) end }
+-- Saving: d:save() -> plain data, d:load(data) resumes at the same line (no actions run again);
+-- moon.dialogue.provider("talk", d) registers it with moon.save.
+--
 -- moon.dialogue.Box draws a typewriter text box with choices, driven by input actions.
 
 local util = require("moon.util")
@@ -33,7 +38,7 @@ local function new(graph, opts)
   return setmetatable({
     graph = graph, story = opts.story, vars = opts.vars or {},
     hooks = opts.hooks or {}, node_id = nil, done = true, visited = {},
-    on_line = opts.on_line, on_end = opts.on_end,
+    on_line = opts.on_line, on_end = opts.on_end, fields = opts.fields or {},
   }, Runner)
 end
 
@@ -103,11 +108,38 @@ function Runner:goto_node(id)
     else
       self.node_id = id
       self.done = false
+      self:_present(node)
       if self.on_line then self.on_line(self:line(), self) end
       return
     end
   end
   self:finish()
+end
+
+-- run the presentation handlers of the custom fields this node has
+function Runner:_present(node)
+  local names = {}
+  for name in pairs(self.fields) do if node[name] ~= nil then names[#names + 1] = name end end
+  table.sort(names)
+  for _, name in ipairs(names) do self.fields[name](node[name], node, self) end
+end
+
+---Plain data to resume this conversation later (current node, visit counts, vars).
+function Runner:save()
+  return { node = self.node_id, done = self.done, visited = moon.pack.copy(self.visited), vars = moon.pack.copy(self.vars) }
+end
+
+---Resume from save(): back at the same line; node actions do not run again, field handlers do.
+function Runner:load(data)
+  self.visited = data.visited or {}
+  for k, v in pairs(data.vars or {}) do self.vars[k] = v end
+  if data.done or not data.node or not self.graph[data.node] then
+    self.node_id, self.done = nil, true
+    return
+  end
+  self.node_id, self.done = data.node, false
+  self:_present(self.graph[self.node_id])
+  if self.on_line then self.on_line(self:line(), self) end
 end
 
 function Runner:start(id)
@@ -246,4 +278,9 @@ function Box:draw()
   g.set_color("white")
 end
 
-return { new = new, Runner = Runner, box = box, Box = Box }
+---Save and restore a runner with moon.save under `key`.
+local function provider(key, runner)
+  moon.save.provider(key, function() return runner:save() end, function(d) runner:load(d) end)
+end
+
+return { new = new, Runner = Runner, box = box, Box = Box, provider = provider }

@@ -18,4 +18,5 @@ test {
     std.testing.refAllDecls(@import("modules/path.zig"));
     std.testing.refAllDecls(@import("modules/fx.zig"));
     std.testing.refAllDecls(@import("tools/docs.zig"));
+    std.testing.refAllDecls(@import("tools/scaffold.zig"));
 }

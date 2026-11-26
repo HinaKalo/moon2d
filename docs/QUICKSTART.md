@@ -1,5 +1,79 @@
 # Quickstart
 
+## 0. The fastest start: folders, no main.lua
+
+```
+moon2d new mygame              # templates: blank (default), platformer
+moon2d mygame                  # title screen, then the game; Esc opens the pause menu
+moon2d gen entity bat --game mygame       # also: scene, system, ui, data, level
+```
+
+A game made with `moon2d new` has no main.lua: `moon.app` runs it by convention.
+
+```
+mygame/
+  conf.lua        title, size, start = "play", controls = { jump = { "space", "pad:a" } }, state = {...}
+  scenes/*.lua    one scene per file (play.lua, shop.lua...); the built-in screens fill in the rest
+  entities/*.lua  prefabs: plain data + functions; the file name is the prefab name
+  systems/*.lua   systems over components (optional)
+  components.lua  default values per component (optional)
+  levels/*.lua    text maps, or levels/*.ldtk / *.tmj
+  data/*.lua      content tables (items, enemies...) -> moon.app.data.items
+  locale/*.lua    translations; ui/theme.lua restyles the built-in screens
+  assets/         images, Aseprite exports, sounds, music, fonts by key ("hero", "sfx.hit")
+```
+
+A scene declares what it needs; every visit gets a fresh `self`, so restarting is free:
+
+```lua
+-- scenes/play.lua
+return {
+  world = { gravity = 600 },          -- self.world: entities updated and drawn for you
+  level = "garden",                   -- levels/garden.lua (or .ldtk/.tmj) spawned into the world
+  camera = { follow = "player" },     -- self.camera, kept inside the level
+  music = "music.forest",
+  load = function(self) moon.hud.banner("Garden", "collect the coins") end,
+  update = function(self, dt)
+    if self.world:count("coin") == 0 then moon.app.go("victory") end
+  end,
+  hud = function(self) moon.hud.text("Coins " .. moon.app.state.coins, "top-right") end,
+}
+```
+
+An entity is plain data (saved, copied, sent over the network) with behavior from its prefab:
+
+```lua
+-- entities/slime.lua
+return {
+  tags = { "enemy" },
+  sprite = "slime",                   -- or anim = { name = "slime", play = "idle" }, or a shape
+  body = { w = 12, h = 8 },           -- collision box, feet at (x, y)
+  vel = { x = 30, y = 0 },            -- moved with collision and gravity
+  health = { hp = 3, max = 3 },
+  on_collide = function(e, other, hit)
+    if hit.nx ~= 0 then e.vel.x = -e.vel.x end
+    if other and other:is("player") then other:damage(1, e) end
+  end,
+  on_death = function(e) moon.effects.play("fx.puff", e.x, e.y) end,
+}
+```
+
+```lua
+-- levels/garden.lua: one character per 16px cell
+return {
+  tile = 16,
+  legend = { ["#"] = "wall", ["="] = "oneway", P = "player", c = "coin", s = "slime" },
+  map = { "##########", "#P  c  s #", "##########" },
+}
+```
+
+Built in: title, pause (Esc / Start), settings (volume, fullscreen, language, screen shake,
+flashes), key and gamepad rebinding, save slots with autosave, game over / victory with retry,
+credits, a loading screen and yes/no dialogs (`moon.app.push("confirm", { text, yes })`). Replace
+one with `scenes/<name>.lua`. Saving stores the gameplay scene, its world and `moon.app.state`;
+hot reload keeps the running scene and world. Everything below still applies: a main.lua with
+callbacks works as before, and `conf.app = true` runs the folders alongside it.
+
 ## 1. A game is a folder
 
 ```

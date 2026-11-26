@@ -108,6 +108,20 @@ function moon.load(args)
   moon.bgm.play(sprites.manifest.audio.bgm_forest, { fade = 2, volume = 0.45 })
   moon.debug.watch("move", function() return (S.player.runner.name or "-") .. " f" .. S.player.runner.frame .. " chain " .. S.player.runner.chain end)
   moon.debug.watch("combo", function() return hud.combo .. " style " .. math.floor(hud.style) .. " " .. hud.RANKS[hud.rank].name end)
+  -- F3: hurtboxes (green) and active hitboxes (red) of everyone, in world space
+  moon.debug.world({ debug_draw = function()
+    local actors = { S.player }
+    for _, e in ipairs(S.enemies) do actors[#actors + 1] = e end
+    for _, a in ipairs(actors) do
+      if a.alive ~= false then
+        g.set_color(0x38b764ff)
+        g.rect("line", combat.hurtbox(a))
+        g.set_color(0xe04040ff)
+        for _, h in ipairs(a.runner:active_hits()) do g.rect("line", combat.hitbox(a, h)) end
+      end
+    end
+    g.set_color("white")
+  end }, S.cam)
   if args[1] == "play" then S.start() end
 end
 

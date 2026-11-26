@@ -74,10 +74,14 @@ const EmitterData = struct {
     }
 
     fn spawn(self: *EmitterData, n: usize, x: f32, y: f32) void {
+        self.spawnDir(n, x, y, self.def.angle, self.def.spread);
+    }
+
+    fn spawnDir(self: *EmitterData, n: usize, x: f32, y: f32, angle: f32, spread: f32) void {
         const d = &self.def;
         for (0..n) |_| {
             if (self.particles.items.len >= @as(usize, @intCast(@max(1, d.max)))) return;
-            const a = d.angle + (@as(f32, @floatCast(self.rng.unit())) - 0.5) * d.spread;
+            const a = angle + (@as(f32, @floatCast(self.rng.unit())) - 0.5) * spread;
             const sp = self.rand(d.speed);
             self.particles.append(engine.gpa, .{
                 .x = x + (@as(f32, @floatCast(self.rng.unit())) - 0.5) * d.area.x,
@@ -222,7 +226,7 @@ pub const Emitter = struct {
         .running = running,
     };
     pub const lua_docs = .{
-        .emit = .{ "n: integer, x?: number, y?: number", "", "Spawn a burst of n particles (at the emitter position by default)." },
+        .emit = .{ "n: integer, x?: number, y?: number, angle?: number, spread?: number", "", "Spawn a burst of n particles (at the emitter position by default); angle/spread override the emitter's direction for this burst only." },
         .update = .{ "dt: number", "", "Advance the simulation (spawns continuously while started)." },
         .draw = .{ "", "", "Draw particles (tinted by the current color)." },
         .move_to = .{ "x: number, y: number", "", "Move the emitter (new particles spawn here)." },
@@ -234,8 +238,8 @@ pub const Emitter = struct {
         .running = .{ "", "boolean", "Emitting continuously." },
     };
 
-    fn emit(self: *Emitter, n: i32, x: ?f32, y: ?f32) void {
-        self.data.spawn(@intCast(@max(0, n)), x orelse self.data.x, y orelse self.data.y);
+    fn emit(self: *Emitter, n: i32, x: ?f32, y: ?f32, angle: ?f32, spread: ?f32) void {
+        self.data.spawnDir(@intCast(@max(0, n)), x orelse self.data.x, y orelse self.data.y, angle orelse self.data.def.angle, spread orelse self.data.def.spread);
     }
     fn update(self: *Emitter, dt: f32) void {
         self.data.update(dt);
