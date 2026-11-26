@@ -1,0 +1,8 @@
+{
+  "$schema": "https://raw.githubusercontent.com/LuaLS/vscode-lua/master/setting/schema.json",
+  "runtime.version": "Lua 5.4",
+  "runtime.path": ["?.lua", "?/init.lua", "src/runtime/?.lua"],
+  "workspace.library": ["docs"],
+  "workspace.ignoreDir": ["zig-pkg", ".zig-cache", "zig-out", "docs/runtime"],
+  "diagnostics.globals": ["moon"]
+}

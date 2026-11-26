@@ -1,0 +1,19 @@
+//! Zig unit tests (zig build test). Lua runtime tests run separately via `moon2d --test tests/lua`.
+const std = @import("std");
+const engine = @import("core/engine.zig");
+
+test {
+    engine.init(std.testing.allocator, std.testing.io);
+    std.testing.refAllDecls(@import("core/vfs.zig"));
+    std.testing.refAllDecls(@import("lua/bind_test.zig"));
+    std.testing.refAllDecls(@import("modules/index.zig"));
+    std.testing.refAllDecls(@import("modules/font.zig"));
+    std.testing.refAllDecls(@import("modules/input.zig"));
+    std.testing.refAllDecls(@import("modules/audio.zig"));
+    std.testing.refAllDecls(@import("modules/rng.zig"));
+    std.testing.refAllDecls(@import("modules/physics.zig"));
+    std.testing.refAllDecls(@import("modules/tilemap.zig"));
+    std.testing.refAllDecls(@import("modules/path.zig"));
+    std.testing.refAllDecls(@import("modules/fx.zig"));
+    std.testing.refAllDecls(@import("tools/docs.zig"));
+}

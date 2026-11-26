@@ -1,0 +1,34 @@
+{
+  "jsonVersion": "1.5.3",
+  "defaultGridSize": 16,
+  "defs": { "defaultGridSize": 16 },
+  "levels": [
+    {
+      "identifier": "Level_0", "iid": "l0", "worldX": 0, "worldY": 0, "pxWid": 64, "pxHei": 48,
+      "__bgColor": "#223344",
+      "fieldInstances": [ { "__identifier": "music", "__type": "String", "__value": "forest" } ],
+      "layerInstances": [
+        {
+          "__type": "Entities", "__identifier": "Entities", "__cWid": 4, "__cHei": 3, "__gridSize": 16,
+          "__pxTotalOffsetX": 0, "__pxTotalOffsetY": 0, "__opacity": 1, "visible": true,
+          "entityInstances": [
+            { "__identifier": "Player", "iid": "p1", "px": [32, 48], "__pivot": [0.5, 1], "width": 16, "height": 16,
+              "fieldInstances": [ { "__identifier": "hp", "__type": "Int", "__value": 3 } ] }
+          ]
+        },
+        {
+          "__type": "IntGrid", "__identifier": "Collision", "__cWid": 4, "__cHei": 3, "__gridSize": 16,
+          "__pxTotalOffsetX": 0, "__pxTotalOffsetY": 0, "__opacity": 1, "visible": true,
+          "__tilesetRelPath": null,
+          "intGridCsv": [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1],
+          "autoLayerTiles": [], "gridTiles": []
+        }
+      ]
+    },
+    {
+      "identifier": "Level_1", "iid": "l1", "worldX": 64, "worldY": 0, "pxWid": 32, "pxHei": 32,
+      "fieldInstances": [],
+      "layerInstances": []
+    }
+  ]
+}

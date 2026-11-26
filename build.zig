@@ -1,0 +1,224 @@
+const std = @import("std");
+const rlz = @import("raylib_zig");
+
+const lua_sources = [_][]const u8{
+    "lapi.c",    "lauxlib.c",  "lbaselib.c", "lcode.c",    "lcorolib.c", "lctype.c",
+    "ldblib.c",  "ldebug.c",   "ldo.c",      "ldump.c",    "lfunc.c",    "lgc.c",
+    "linit.c",   "liolib.c",   "llex.c",     "lmathlib.c", "lmem.c",     "loadlib.c",
+    "lobject.c", "lopcodes.c", "loslib.c",   "lparser.c",  "lstate.c",   "lstring.c",
+    "lstrlib.c", "ltable.c",   "ltablib.c",  "ltm.c",      "lundump.c",  "lutf8lib.c",
+    "lvm.c",     "lzio.c",
+};
+
+pub fn build(b: *std.Build) !void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+    const is_web = target.result.os.tag == .emscripten;
+
+    const game_dir = b.option([]const u8, "game", "Game directory to bundle (web build / pack)") orelse "examples/hello";
+
+    // ---------------------------------------------------------------- Lua 5.4
+    const lua_dep = b.dependency("lua", .{});
+    const lua_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    lua_mod.addIncludePath(lua_dep.path("src"));
+    // Lua's error handling is setjmp/longjmp; on the web it must be lowered by the emscripten SjLj pass.
+    const lua_flags: []const []const u8 = if (is_web)
+        &.{ "-std=gnu99", "-fno-sanitize=undefined", "-mllvm", "-enable-emscripten-sjlj" }
+    else
+        &.{ "-std=gnu99", "-fno-sanitize=undefined" };
+    lua_mod.addCSourceFiles(.{ .root = lua_dep.path("src"), .files = &lua_sources, .flags = lua_flags });
+    switch (target.result.os.tag) {
+        .windows => {},
+        .emscripten => lua_mod.addCMacro("LUA_USE_POSIX", "1"),
+        else => lua_mod.addCMacro("LUA_USE_LINUX", "1"),
+    }
+    const lua_lib = b.addLibrary(.{ .name = "lua", .root_module = lua_mod, .linkage = .static });
+
+    // ---------------------------------------------------------------- raylib
+    const raylib_dep = b.dependency("raylib_zig", .{ .target = target, .optimize = optimize });
+    const raylib = raylib_dep.module("raylib");
+    const raylib_artifact = raylib_dep.artifact("raylib");
+
+    // ---------------------------------------------------------------- engine module
+    const build_opts = b.addOptions();
+    build_opts.addOption(bool, "web", is_web);
+    build_opts.addOption([]const u8, "version", "0.1.0");
+
+    const engine_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    engine_mod.addImport("raylib", raylib);
+    engine_mod.addImport("build_options", build_opts.createModule());
+    engine_mod.addIncludePath(lua_dep.path("src"));
+    engine_mod.linkLibrary(lua_lib);
+    engine_mod.linkLibrary(raylib_artifact);
+
+    if (is_web) {
+        try buildWeb(b, engine_mod, raylib_dep, raylib_artifact, lua_lib, optimize, game_dir);
+        return;
+    }
+
+    const exe = b.addExecutable(.{ .name = "moon2d", .root_module = engine_mod });
+    // -Dgui: no console window on Windows (for shipping a packed game; logs then go nowhere)
+    if (b.option(bool, "gui", "Build a Windows GUI-subsystem executable (no console window)") orelse false) {
+        exe.subsystem = .windows;
+    }
+    b.installArtifact(exe);
+
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
+    b.step("run", "Run the engine (pass args after --)").dependOn(&run_cmd.step);
+
+    // ---------------------------------------------------------------- tests
+    const test_mod = b.createModule(.{
+        .root_source_file = b.path("src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    test_mod.addImport("raylib", raylib);
+    test_mod.addImport("build_options", build_opts.createModule());
+    test_mod.addIncludePath(lua_dep.path("src"));
+    test_mod.linkLibrary(lua_lib);
+    test_mod.linkLibrary(raylib_artifact);
+    const unit_tests = b.addTest(.{ .root_module = test_mod });
+    const run_unit = b.addRunArtifact(unit_tests);
+
+    const lua_tests = b.addRunArtifact(exe);
+    lua_tests.addArgs(&.{ "--headless", "--test", "tests/lua" });
+
+    const test_step = b.step("test", "Run Zig unit tests and headless Lua tests");
+    test_step.dependOn(&run_unit.step);
+    test_step.dependOn(&lua_tests.step);
+
+    // ---------------------------------------------------------------- tooling
+    const types_cmd = b.addRunArtifact(exe);
+    types_cmd.addArgs(&.{ "--gen-types", "docs" });
+    b.step("docs", "Generate docs/moon.d.lua and docs/API.md").dependOn(&types_cmd.step);
+
+    const pack_cmd = b.addRunArtifact(exe);
+    pack_cmd.addArgs(&.{ "--pack", game_dir });
+    const packed_exe = pack_cmd.addOutputFileArg("game.exe");
+    pack_cmd.expectExitCode(0); // the tool logs progress to stderr; only the exit code matters
+    const install_packed = b.addInstallBinFile(packed_exe, "game.exe");
+    b.step("pack", "Fuse -Dgame=<dir> into a standalone zig-out/bin/game.exe").dependOn(&install_packed.step);
+}
+
+fn buildWeb(
+    b: *std.Build,
+    engine_mod: *std.Build.Module,
+    raylib_dep: *std.Build.Dependency,
+    raylib_artifact: *std.Build.Step.Compile,
+    lua_lib: *std.Build.Step.Compile,
+    optimize: std.builtin.OptimizeMode,
+    game_dir: []const u8,
+) !void {
+    const emsdk = rlz.emsdk;
+    // raylib's build always attaches an "Activate EMSDK" step (takeown + `emsdk install 4.0.19`), which
+    // fails without admin rights and asks for a version the pinned emsdk (4.0.9) does not know.
+    // The SDK is installed once with `python emsdk.py install 4.0.9 && python emsdk.py activate 4.0.9`
+    // inside zig-pkg/<emsdk>, so drop that step.
+    {
+        const deps = &raylib_artifact.step.dependencies;
+        var i: usize = 0;
+        while (i < deps.items.len) {
+            if (std.mem.eql(u8, deps.items[i].name, "Activate EMSDK")) _ = deps.orderedRemove(i) else i += 1;
+        }
+    }
+    // Lua (and our code) need the emscripten sysroot headers.
+    lua_lib.root_module.addIncludePath(try emsdk.path(b, "upstream/emscripten/cache/sysroot/include"));
+    const wasm = b.addLibrary(.{ .name = "moon2d", .root_module = engine_mod });
+
+    var flags = emsdk.emccDefaultFlags(b.allocator, .{ .optimize = optimize, .asyncify = false, .fsanitize = false });
+    try flags.put("-sSUPPORT_LONGJMP=emscripten", {});
+    try flags.put("-lidbfs.js", {});
+    var settings = emsdk.emccDefaultSettings(b.allocator, .{
+        .optimize = optimize,
+        .memory_growth = true,
+        .total_memory = 64 * 1024 * 1024,
+    });
+    try settings.put("EXPORTED_RUNTIME_METHODS", "['ccall','FS','IDBFS']");
+    try settings.put("STACK_SIZE", "1048576");
+
+    const emcc_step = try emsdk.emccStep(b, &.{}, &.{ raylib_artifact, lua_lib, wasm }, .{
+        .optimize = optimize,
+        .flags = flags,
+        .settings = settings,
+        .shell_file_path = b.path("src/web/shell.html"),
+        // one folder per game: zig-out/web/<game_dir basename>/index.html
+        .install_dir = .{ .custom = b.fmt("web/{s}", .{std.fs.path.basename(game_dir)}) },
+        .preload_paths = &.{.{ .src_path = b.path(game_dir), .virtual_path = "/game" }},
+        .out_file_name = "index.html",
+    });
+    // emcc.py can't be spawned directly on Windows; use emcc.bat (same fix as raylib-zig).
+    if (@import("builtin").os.tag == .windows) {
+        for (emcc_step.dependencies.items) |dep| {
+            const run = dep.cast(std.Build.Step.Run) orelse continue;
+            run.argv.items[0].lazy_path.lazy_path = try emsdk.path(b, "upstream/emscripten/emcc.bat");
+            break;
+        }
+    }
+    _ = raylib_dep;
+    b.getInstallStep().dependOn(emcc_step);
+
+    // web-check: Lua error handling (setjmp/longjmp) inside wasm, run under emsdk's Node.
+    const check_mod = b.createModule(.{
+        .root_source_file = b.path("src/webcheck.zig"),
+        .target = engine_mod.resolved_target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    check_mod.linkLibrary(lua_lib);
+    const check_lib = b.addLibrary(.{ .name = "webcheck", .root_module = check_mod });
+    var check_flags = emsdk.EmccFlags.init(b.allocator);
+    try check_flags.put("-sSUPPORT_LONGJMP=emscripten", {});
+    try check_flags.put("-sENVIRONMENT=node", {});
+    var check_settings = emsdk.EmccSettings.init(b.allocator);
+    try check_settings.put("ALLOW_MEMORY_GROWTH", "1");
+    const check_emcc = try emsdk.emccStep(b, &.{}, &.{ lua_lib, check_lib }, .{
+        .optimize = optimize,
+        .flags = check_flags,
+        .settings = check_settings,
+        .install_dir = .{ .custom = "webcheck" },
+        .out_file_name = "webcheck.js",
+    });
+    if (@import("builtin").os.tag == .windows) {
+        for (check_emcc.dependencies.items) |dep| {
+            const run = dep.cast(std.Build.Step.Run) orelse continue;
+            run.argv.items[0].lazy_path.lazy_path = try emsdk.path(b, "upstream/emscripten/emcc.bat");
+            break;
+        }
+    }
+    const node_exe = try emsdk.path(b, if (@import("builtin").os.tag == .windows) "node/20.18.0_64bit/bin/node.exe" else "node/20.18.0_64bit/bin/node");
+    const node = b.addRunFile(node_exe);
+    node.addFileArg(b.graph.path(.install_prefix, "webcheck/webcheck.js"));
+    node.step.dependOn(check_emcc);
+    b.step("web-check", "Verify Lua error handling under wasm (needs -Dtarget=wasm32-emscripten)").dependOn(&node.step);
+    b.step("web", "Build the web bundle into zig-out/web/<game>").dependOn(emcc_step);
+
+    // web-smoke: run the bundled game headless under Node for N frames; any engine [error] fails.
+    const frames = b.option(u32, "frames", "Frames for web-smoke (default 300)") orelse 300;
+    const game_args = b.option([]const u8, "args", "Space-separated game arguments for web-smoke") orelse "";
+    const smoke = b.addRunFile(node_exe);
+    smoke.addArgs(&.{
+        "-e",
+        b.fmt(
+            \\globalThis.moonHeadless = 1; globalThis.moonFrames = {d}; globalThis.moonArgs = "{s}";
+            \\const fail = (...a) => {{ const s = a.join(" "); if (s.includes("[error]") || s.includes("Aborted")) process.exitCode = 1; }};
+            \\for (const k of ["error", "warn", "log"]) {{ const o = console[k]; console[k] = (...a) => {{ fail(...a); o(...a); }}; }}
+            \\process.on("uncaughtException", (e) => {{ console.error(e); process.exitCode = 1; }});
+            \\require(process.cwd() + "/index.js");
+        , .{ frames, game_args }),
+    });
+    smoke.setCwd(b.graph.path(.install_prefix, b.fmt("web/{s}", .{std.fs.path.basename(game_dir)})));
+    smoke.step.dependOn(emcc_step);
+    b.step("web-smoke", "Run -Dgame headless as wasm under Node (-Dframes, -Dargs)").dependOn(&smoke.step);
+}

@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>moon2d</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  canvas.game { display: block; width: 100vw; height: 100vh; outline: none; image-rendering: pixelated; }
+  #status { position: fixed; left: 0; right: 0; bottom: 16px; text-align: center;
+            font: 14px/1.4 system-ui, sans-serif; color: #9aa; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas class="game" id="canvas" oncontextmenu="event.preventDefault()" tabindex="-1"></canvas>
+<div id="status">loading…</div>
+<script>
+  var statusEl = document.getElementById('status');
+  var canvas = document.getElementById('canvas');
+  function fit() {
+    // raylib reads the canvas element size; keep the backing store at device pixels
+    canvas.width = Math.floor(window.innerWidth);
+    canvas.height = Math.floor(window.innerHeight);
+  }
+  window.addEventListener('resize', fit);
+  var Module = {
+    canvas: canvas,
+    print: function (t) { console.log(t); },
+    printErr: function (t) { console.warn(t); },
+    setStatus: function (t) { statusEl.textContent = t || ''; statusEl.style.display = t ? 'block' : 'none'; },
+    monitorRunDependencies: function (left) { if (left) Module.setStatus('loading… (' + left + ')'); },
+    onRuntimeInitialized: function () { fit(); Module.setStatus(''); canvas.focus(); },
+  };
+  window.addEventListener('click', function () { canvas.focus(); });
+  window.onerror = function (msg) { Module.setStatus('error: ' + msg); };
+</script>
+{{{ SCRIPT }}}
+</body>
+</html>

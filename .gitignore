@@ -1,0 +1,7 @@
+.zig-cache/
+zig-out/
+zig-pkg/
+out/
+docs/runtime/
+*.rec
+.moon-test-save/

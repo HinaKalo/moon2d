@@ -1,0 +1,401 @@
+//! Main loop. The order of a frame, start to finish:
+//!
+//!   poll files (hot reload) -> input.frameBegin
+//!   N fixed ticks:  input.tickBegin -> moon._tick(dt)
+//!   moon._frame(dt)                      (once per frame, variable dt)
+//!   draw: gfx.beginFrame -> moon._draw(alpha) -> gfx.endFrame (present) -> moon._overlay() (window space)
+//!   audio.update
+//!
+//! The Lua side of each hook lives in runtime/moon/boot.lua, so the whole loop is readable code.
+const std = @import("std");
+const util = @import("util.zig");
+const rl = @import("raylib");
+const engine = @import("engine.zig");
+const log = @import("log.zig");
+const web = @import("web.zig");
+const c = @import("../lua/c.zig");
+const bind = @import("../lua/bind.zig");
+const vm = @import("../lua/vm.zig");
+const gfx = @import("../modules/gfx.zig");
+const font = @import("../modules/font.zig");
+const input = @import("../modules/input.zig");
+const hooks = @import("../modules/hooks.zig");
+
+var state: enum { booting, running, failed } = .booting;
+var accumulator: f64 = 0;
+var reload_timer: f64 = 0;
+var exit_code: u8 = 0;
+var deterministic = false;
+var saved_state: ?[]u8 = null;
+
+// ---------------------------------------------------------------- conf.lua
+fn loadConf(l: *c.State) void {
+    if (!engine.vfs.exists("conf.lua")) return;
+    vm.runFileResult(l, "conf.lua") catch {
+        log.err("conf.lua failed; using defaults", .{});
+        return;
+    };
+    defer c.lua_pop(l, 1);
+    if (c.lua_type(l, -1) != c.TTABLE) {
+        log.warn("conf.lua should return a table", .{});
+        return;
+    }
+    const t = c.lua_gettop(l);
+    // protected read so a bad value reports instead of aborting
+    c.lua_pushcfunction(l, struct {
+        fn read(ls: ?*c.State) callconv(.c) c_int {
+            const s = ls.?;
+            var conf = bind.getStruct(s, engine.Conf, 1);
+            // strings point into Lua memory: copy them
+            conf.title = engine.dupe(conf.title);
+            conf.identity = engine.dupe(conf.identity);
+            if (conf.font) |f| conf.font = engine.dupe(f);
+            if (conf.exit_key) |k| conf.exit_key = engine.dupe(k);
+            engine.conf = conf;
+            return 0;
+        }
+    }.read);
+    c.lua_pushvalue(l, t);
+    vm.pcall(l, 1, 0) catch log.err("invalid conf.lua: {s}", .{vm.last_error});
+}
+
+// ---------------------------------------------------------------- lifecycle
+fn saveRootPath() []const u8 {
+    if (engine.is_web) return "/save";
+    if (engine.headless and engine.run_opts.test_dir != null) return ".moon-test-save";
+    if (engine.getEnv("APPDATA")) |appdata| {
+        return std.fmt.allocPrint(engine.arena, "{s}/moon2d/{s}", .{ appdata, engine.conf.identity }) catch "save";
+    }
+    if (engine.getEnv("HOME")) |home| {
+        return std.fmt.allocPrint(engine.arena, "{s}/.local/share/moon2d/{s}", .{ home, engine.conf.identity }) catch "save";
+    }
+    return "save";
+}
+
+fn openWindow() void {
+    if (engine.headless) return;
+    const conf = engine.conf;
+    rl.setTraceLogLevel(.warning);
+    var flags: rl.ConfigFlags = .{};
+    flags.window_resizable = conf.resizable;
+    flags.vsync_hint = conf.vsync;
+    flags.msaa_4x_hint = conf.msaa;
+    flags.window_highdpi = conf.high_dpi;
+    if (engine.run_opts.screenshot != null and engine.run_opts.frames != null) flags.window_hidden = true;
+    rl.setConfigFlags(flags);
+    const sc = if (conf.scale_mode == .none) 1 else conf.scale;
+    const w: i32 = @intFromFloat(@as(f32, @floatFromInt(conf.width)) * sc);
+    const h: i32 = @intFromFloat(@as(f32, @floatFromInt(conf.height)) * sc);
+    const title = engine.dupeZ(conf.title);
+    rl.initWindow(w, h, title);
+    engine.window_open = rl.isWindowReady();
+    if (!engine.window_open) {
+        log.err("could not open a window; running headless", .{});
+        engine.headless = true;
+        return;
+    }
+    rl.setWindowMinSize(@min(w, conf.width), @min(h, conf.height));
+    if (conf.fps > 0) rl.setTargetFPS(conf.fps);
+    // Esc should not close the game unless asked for
+    rl.setExitKey(.null);
+    if (conf.exit_key) |k| {
+        if (input.parseSource(k)) |s| if (s.kind == .key) rl.setExitKey(@fromBackingInt(@intCast(@as(c_int, s.code))));
+    }
+    if (conf.fullscreen) {
+        if (engine.is_web) rl.toggleFullscreen() else rl.toggleBorderlessWindowed();
+    }
+}
+
+/// Create the VM, read conf.lua (first boot only), and boot the runtime + game.
+fn startLua(first: bool) !void {
+    const l = try vm.create();
+    if (first) {
+        loadConf(l);
+        engine.tick_dt = if (engine.conf.tick_rate > 0) 1.0 / @as(f64, @floatFromInt(engine.conf.tick_rate)) else 1.0 / 60.0;
+        openWindow();
+        hooks.afterWindow();
+        // the module tables captured `headless` at creation; refresh it
+        _ = c.lua_getglobal(l, "moon");
+        c.lua_pushboolean(l, @intFromBool(engine.headless));
+        c.lua_setfield(l, -2, "headless");
+        c.lua_pop(l, 1);
+        engine.vfs.setSaveRoot(saveRootPath()) catch |e| log.warn("save directory unavailable: {s}", .{@errorName(e)});
+        if (engine.is_web) web.mountSaveFs();
+    }
+    // seed
+    const seed: i64 = if (engine.run_opts.replay != null) input.rec_seed else engine.conf.seed orelse @truncate(std.Io.Timestamp.now(engine.io, .real).nanoseconds);
+    _ = c.lua_getglobal(l, "moon");
+    c.lua_pushinteger(l, seed);
+    c.lua_setfield(l, -2, "seed");
+    c.lua_pushboolean(l, @intFromBool(engine.conf.debug and !engine.headless));
+    c.lua_setfield(l, -2, "debug_enabled");
+    if (saved_state) |s| {
+        bind.pushStr(l, s);
+        c.lua_setfield(l, -2, "_saved_state");
+        engine.gpa.free(s);
+        saved_state = null;
+    }
+    c.lua_pop(l, 1);
+    if (first and engine.run_opts.record != null) input.startRecording(engine.run_opts.record.?, seed);
+
+    try vm.boot(l);
+    _ = try vm.callMoon(l, "_load", &.{});
+    input.snapshotActionNames();
+}
+
+fn stopLua() void {
+    const l = engine.L orelse return;
+    // ask the game for state to carry over (moon.state serialized by boot.lua)
+    if (c.lua_getglobal(l, "moon") == c.TTABLE) {
+        if (c.lua_getfield(l, -1, "_serialize_state") == c.TFUNCTION) {
+            vm.pcall(l, 0, 1) catch {
+                c.lua_pushnil(l);
+            };
+            if (bind.toStr(l, -1)) |s| saved_state = engine.gpa.dupe(u8, s) catch null;
+        }
+        c.lua_pop(l, 1);
+    }
+    c.lua_pop(l, 1);
+    vm.destroy(l);
+    input.onLuaReload();
+    hooks.onLuaReload();
+}
+
+fn reloadLua() void {
+    log.info("--- reloading Lua ---", .{});
+    if (engine.L != null) stopLua();
+    accumulator = 0;
+    startLua(false) catch {
+        state = .failed;
+        return;
+    };
+    state = .running;
+}
+
+fn fail() void {
+    state = .failed;
+    if (engine.headless) {
+        exit_code = 1;
+        engine.quit_requested = true;
+    }
+}
+
+fn call(name: [:0]const u8, args: []const f64) void {
+    const l = engine.L orelse return;
+    _ = vm.callMoon(l, name, args) catch fail();
+}
+
+// ---------------------------------------------------------------- frame
+fn pollHotReload(dt: f64) void {
+    if (!engine.conf.hot_reload or engine.is_web or engine.headless) return;
+    reload_timer += dt;
+    if (reload_timer < 0.4) return;
+    reload_timer = 0;
+    const changed = engine.vfs.changedFiles(engine.gpa) catch return;
+    defer engine.gpa.free(changed);
+    var lua_changed = false;
+    for (changed) |p| {
+        if (std.mem.endsWith(u8, p, ".lua")) {
+            log.info("changed: {s}", .{p});
+            lua_changed = true;
+        } else {
+            gfx.onFileChanged(p);
+            font.onFileChanged(p);
+            hooks.onFileChanged(p);
+        }
+    }
+    if (lua_changed) engine.reload_requested = true;
+}
+
+fn frameStep() void {
+    if (engine.canDraw() and rl.windowShouldClose()) engine.quit_requested = true;
+    if (engine.is_web and web.saveFsState() == 0) {
+        // wait for IndexedDB before running the game
+        rl.beginDrawing();
+        rl.clearBackground(rl.Color.black);
+        rl.endDrawing();
+        return;
+    }
+    if (state == .booting) {
+        state = .running;
+        startLua(false) catch {
+            fail();
+        };
+    }
+
+    var dt: f64 = if (engine.canDraw()) rl.getFrameTime() else engine.tick_dt;
+    if (deterministic) dt = engine.tick_dt;
+    dt = std.math.clamp(dt, 0, 0.25);
+    engine.frame_dt = dt;
+    engine.frame += 1;
+
+    pollHotReload(dt);
+    if (engine.reload_requested) {
+        engine.reload_requested = false;
+        reloadLua();
+    }
+
+    input.frameBegin();
+
+    if (state == .running) {
+        if (engine.conf.tick_rate > 0) {
+            accumulator += dt;
+            var n: i32 = 0;
+            while (accumulator >= engine.tick_dt and state == .running) {
+                if (n >= engine.conf.max_ticks_per_frame) {
+                    accumulator = 0; // drop time instead of spiraling
+                    break;
+                }
+                input.tickBegin();
+                engine.tick += 1;
+                engine.time += engine.tick_dt;
+                call("_tick", &.{engine.tick_dt});
+                accumulator -= engine.tick_dt;
+                n += 1;
+            }
+            engine.alpha = if (engine.tick_dt > 0) accumulator / engine.tick_dt else 0;
+        } else {
+            input.tickBegin();
+            engine.tick += 1;
+            engine.time += dt;
+            call("_tick", &.{dt});
+            engine.alpha = 1;
+        }
+        if (state == .running) call("_frame", &.{dt});
+    } else if (engine.canDraw()) {
+        if (rl.isKeyPressed(.f5) or (rl.isKeyDown(.left_control) and rl.isKeyPressed(.r))) engine.reload_requested = true;
+        if (rl.isKeyDown(.left_control) and rl.isKeyPressed(.c)) {
+            const z = util.dupeZ(engine.gpa, vm.last_error) catch null;
+            if (z) |s| {
+                rl.setClipboardText(s);
+                engine.gpa.free(s);
+            }
+        }
+    }
+
+    if (engine.canDraw()) {
+        rl.beginDrawing();
+        gfx.beginFrame();
+        if (state == .running) call("_draw", &.{engine.alpha});
+        gfx.endFrame();
+        if (state == .running) call("_overlay", &.{});
+        gfx.endOverlay();
+        if (state == .failed) drawErrorScreen();
+        rl.endDrawing();
+    }
+    hooks.afterFrame(dt);
+
+    if (engine.run_opts.frames) |limit| {
+        if (engine.frame >= limit) engine.quit_requested = true;
+        if (engine.run_opts.screenshot) |p| {
+            if (engine.frame + 1 == limit) gfx.requestScreenshotFile(p);
+        }
+    }
+    if (input.replayDone() and engine.run_opts.frames == null) {
+        if (input.replay_mismatch) |t| {
+            log.err("replay finished: diverged at tick {d}", .{t});
+            exit_code = 2;
+        } else log.info("replay finished: no divergence", .{});
+        engine.quit_requested = true;
+    }
+}
+
+fn webFrame() callconv(.c) void {
+    frameStep();
+    if (engine.quit_requested) {
+        // browsers keep the page; headless runs (Node smoke tests) exit with the game's status
+        shutdown();
+        web.cancelMainLoop();
+        if (engine.headless) web.exit(exit_code);
+    }
+}
+
+// ---------------------------------------------------------------- error screen
+fn drawErrorScreen() void {
+    const sw = rl.getScreenWidth();
+    rl.drawRectangle(0, 0, sw, rl.getScreenHeight(), .{ .r = 24, .g = 18, .b = 30, .a = 245 });
+    rl.drawText("Lua error", 24, 20, 30, .{ .r = 255, .g = 110, .b = 110, .a = 255 });
+    rl.drawText("F5 or save a file to reload  -  Ctrl+C copies the message", 24, 58, 16, rl.Color.light_gray);
+    var y: i32 = 92;
+    var it = std.mem.splitScalar(u8, vm.last_error, '\n');
+    var buf: [512]u8 = undefined;
+    while (it.next()) |line| {
+        if (y > rl.getScreenHeight() - 20) break;
+        const expanded = std.mem.replaceOwned(u8, engine.gpa, line, "\t", "    ") catch continue;
+        defer engine.gpa.free(expanded);
+        const n = @min(expanded.len, buf.len - 1);
+        @memcpy(buf[0..n], expanded[0..n]);
+        buf[n] = 0;
+        rl.drawText(buf[0..n :0], 24, y, 16, rl.Color.white);
+        y += 20;
+    }
+}
+
+// ---------------------------------------------------------------- entry
+pub fn run() u8 {
+    engine.headless = engine.run_opts.headless;
+    deterministic = engine.run_opts.frames != null or engine.run_opts.record != null or engine.run_opts.replay != null or engine.headless;
+    if (engine.run_opts.replay) |p| {
+        input.loadReplay(p) catch |e| {
+            log.err("cannot load replay {s}: {s}", .{ p, @errorName(e) });
+            input.shutdown();
+            return 1;
+        };
+    }
+
+    startLua(true) catch {
+        fail();
+    };
+    if (state != .failed) state = .running;
+
+    if (engine.is_web) {
+        web.setMainLoop(webFrame);
+        return 0;
+    }
+
+    if (engine.headless and engine.run_opts.frames == null and engine.run_opts.replay == null) {
+        // headless without a frame budget: run one tick (scripts, tests) and exit
+        engine.run_opts.frames = 1;
+    }
+    while (!engine.quit_requested) frameStep();
+    shutdown();
+    return exit_code;
+}
+
+fn shutdown() void {
+    if (engine.L) |l| {
+        _ = vm.callMoon(l, "_quit", &.{}) catch {};
+        vm.destroy(l);
+    }
+    input.shutdown();
+    hooks.shutdown();
+    gfx.shutdown();
+    font.shutdown();
+    if (engine.window_open) rl.closeWindow();
+    engine.window_open = false;
+}
+
+/// Run every *.lua file in `dir` through the runtime test runner (headless). Returns failures > 0.
+pub fn runTests() u8 {
+    engine.headless = true;
+    const l = vm.create() catch return 1;
+    defer {
+        vm.destroy(l);
+        input.shutdown();
+        gfx.shutdown();
+        font.shutdown();
+        hooks.shutdown();
+    }
+    engine.vfs.setSaveRoot(saveRootPath()) catch {};
+    vm.boot(l) catch return 1;
+    _ = c.lua_getglobal(l, "require");
+    bind.pushStr(l, "moon.test");
+    vm.pcall(l, 1, 1) catch return 1;
+    _ = c.lua_getfield(l, -1, "run_dir");
+    c.lua_remove(l, -2);
+    bind.pushStr(l, ".");
+    vm.pcall(l, 1, 1) catch return 1;
+    const failures = c.lua_tointegerx(l, -1, null);
+    c.lua_pop(l, 1);
+    return if (failures > 0) 1 else 0;
+}

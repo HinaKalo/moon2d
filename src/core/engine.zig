@@ -1,0 +1,103 @@
+//! Process-wide engine context. Everything the native modules share lives here, in plain sight.
+const std = @import("std");
+const util = @import("util.zig");
+const build_options = @import("build_options");
+const c = @import("../lua/c.zig");
+const Vfs = @import("vfs.zig").Vfs;
+
+pub const is_web = build_options.web;
+pub const version = build_options.version;
+
+pub const ScaleMode = enum { pixel, fit, stretch, none };
+pub const Filter = enum { nearest, linear };
+
+/// Values read from the game's conf.lua (all optional).
+pub const Conf = struct {
+    title: []const u8 = "moon2d",
+    width: i32 = 640,
+    height: i32 = 360,
+    scale: f32 = 2,
+    scale_mode: ScaleMode = .pixel,
+    filter: Filter = .nearest,
+    resizable: bool = true,
+    vsync: bool = true,
+    fullscreen: bool = false,
+    high_dpi: bool = false,
+    msaa: bool = false,
+    fps: i32 = 0,
+    /// Fixed update rate in Hz. 0 = variable step (update once per frame).
+    tick_rate: i32 = 60,
+    max_ticks_per_frame: i32 = 5,
+    identity: []const u8 = "moon2d",
+    font: ?[]const u8 = null,
+    /// default text size; the built-in font is a 10px bitmap font, so 10/20 look crisp
+    font_size: i32 = 10,
+    audio: bool = true,
+    debug: bool = true,
+    hot_reload: bool = true,
+    seed: ?i64 = null,
+    exit_key: ?[]const u8 = null,
+};
+
+pub var gpa: std.mem.Allocator = undefined;
+pub var io: std.Io = undefined;
+pub var arena_state: std.heap.ArenaAllocator = undefined;
+/// Long-lived strings (conf values, paths).
+pub var arena: std.mem.Allocator = undefined;
+
+pub var env: ?*std.process.Environ.Map = null;
+
+pub fn getEnv(key: []const u8) ?[]const u8 {
+    const m = env orelse return null;
+    return m.get(key);
+}
+
+pub var conf: Conf = .{};
+pub var vfs: Vfs = undefined;
+pub var headless: bool = false;
+pub var window_open: bool = false;
+pub var audio_open: bool = false;
+pub var L: ?*c.State = null;
+
+/// Frame / tick counters, set by app.zig.
+pub var frame: u64 = 0;
+pub var tick: u64 = 0;
+pub var time: f64 = 0;
+pub var tick_dt: f64 = 1.0 / 60.0;
+pub var frame_dt: f64 = 0;
+pub var alpha: f64 = 0;
+pub var quit_requested: bool = false;
+pub var reload_requested: bool = false;
+
+/// Command-line options that influence runtime behavior.
+pub const RunOptions = struct {
+    game_path: []const u8 = ".",
+    headless: bool = false,
+    frames: ?u64 = null,
+    screenshot: ?[]const u8 = null,
+    record: ?[]const u8 = null,
+    replay: ?[]const u8 = null,
+    test_dir: ?[]const u8 = null,
+    args: []const []const u8 = &.{},
+};
+pub var run_opts: RunOptions = .{};
+
+pub fn init(alloc: std.mem.Allocator, the_io: std.Io) void {
+    gpa = alloc;
+    io = the_io;
+    arena_state = std.heap.ArenaAllocator.init(alloc);
+    arena = arena_state.allocator();
+}
+
+pub fn dupe(s: []const u8) []const u8 {
+    return arena.dupe(u8, s) catch @panic("out of memory");
+}
+
+pub fn dupeZ(s: []const u8) [:0]const u8 {
+    return util.dupeZ(arena, s) catch @panic("out of memory");
+}
+
+/// True when GPU-backed drawing is possible.
+pub fn canDraw() bool {
+    return window_open and !headless;
+}

@@ -1,0 +1,18 @@
+{
+  "type": "map", "orientation": "orthogonal", "renderorder": "right-down",
+  "width": 3, "height": 2, "tilewidth": 8, "tileheight": 8, "infinite": false,
+  "layers": [
+    { "type": "tilelayer", "name": "ground", "id": 1, "width": 3, "height": 2, "x": 0, "y": 0,
+      "opacity": 1, "visible": true, "data": [0, 1, 2, 3, 0, 0] },
+    { "type": "objectgroup", "name": "objects", "id": 2, "opacity": 1, "visible": true, "x": 0, "y": 0,
+      "objects": [
+        { "id": 1, "name": "spawn", "type": "player", "x": 8, "y": 16, "width": 0, "height": 0, "point": true,
+          "rotation": 0, "visible": true,
+          "properties": [ { "name": "facing", "type": "string", "value": "left" } ] }
+      ] }
+  ],
+  "tilesets": [
+    { "firstgid": 1, "name": "tiles", "image": "tiles.png", "imagewidth": 16, "imageheight": 16,
+      "columns": 2, "tilewidth": 8, "tileheight": 8, "tilecount": 4, "margin": 0, "spacing": 0 }
+  ]
+}
