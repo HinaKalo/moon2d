@@ -468,6 +468,8 @@ var cur_color: Color = rl.Color.white;
 var line_width: f32 = 1;
 var cur_font: ?*font.FontObj = null;
 var cur_font_ref: bind.Ref = .{};
+/// The VM that owns cur_font_ref (drawing is main-thread only; other VMs must not release it).
+var cur_font_vm: ?*c.State = null;
 var current_shader: ?u32 = null;
 var cur_blend: rl.BlendMode = .alpha;
 var matrix_depth: i32 = 0;
@@ -917,6 +919,7 @@ fn setFont(l: *c.State, f: bind.Index) void {
     const fo = bind.checkUser(l, font.Font, f.idx);
     cur_font = fo.obj;
     cur_font_ref = bind.Ref.create(l, f.idx);
+    cur_font_vm = l;
 }
 
 fn getFont(l: *c.State) bind.Pushed {
@@ -1692,6 +1695,8 @@ pub fn luaOpen(l: *c.State) void {
 }
 
 pub fn luaClose(l: *c.State) void {
+    if (cur_font_vm != l) return;
     cur_font_ref.release(l);
     cur_font = null;
+    cur_font_vm = null;
 }

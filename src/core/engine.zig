@@ -61,17 +61,21 @@ pub var vfs: Vfs = undefined;
 pub var headless: bool = false;
 pub var window_open: bool = false;
 pub var audio_open: bool = false;
-pub var L: ?*c.State = null;
+// Per-VM state is thread-local: a server runs one Lua VM per room, each on its own thread, and
+// every VM sees its own clock. The main thread's values are the game's.
 
-/// Frame / tick counters, set by app.zig.
-pub var frame: u64 = 0;
-pub var tick: u64 = 0;
-pub var time: f64 = 0;
-pub var tick_dt: f64 = 1.0 / 60.0;
-pub var frame_dt: f64 = 0;
-pub var alpha: f64 = 0;
-pub var quit_requested: bool = false;
-pub var reload_requested: bool = false;
+/// The Lua VM of the current thread.
+pub threadlocal var L: ?*c.State = null;
+
+/// Frame / tick counters, set by app.zig (and by each room thread on a server).
+pub threadlocal var frame: u64 = 0;
+pub threadlocal var tick: u64 = 0;
+pub threadlocal var time: f64 = 0;
+pub threadlocal var tick_dt: f64 = 1.0 / 60.0;
+pub threadlocal var frame_dt: f64 = 0;
+pub threadlocal var alpha: f64 = 0;
+pub threadlocal var quit_requested: bool = false;
+pub threadlocal var reload_requested: bool = false;
 
 /// Command-line options that influence runtime behavior.
 pub const RunOptions = struct {
@@ -93,11 +97,17 @@ pub fn init(alloc: std.mem.Allocator, the_io: std.Io) void {
     arena = arena_state.allocator();
 }
 
+var arena_lock: util.SpinLock = .{};
+
 pub fn dupe(s: []const u8) []const u8 {
+    arena_lock.lock();
+    defer arena_lock.unlock();
     return arena.dupe(u8, s) catch @panic("out of memory");
 }
 
 pub fn dupeZ(s: []const u8) [:0]const u8 {
+    arena_lock.lock();
+    defer arena_lock.unlock();
     return util.dupeZ(arena, s) catch @panic("out of memory");
 }
 

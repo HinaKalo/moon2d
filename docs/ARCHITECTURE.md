@@ -21,7 +21,8 @@ everything that decides *what the game is* lives in Lua where it can be read and
 
 1. poll changed files (hot reload) → reload Lua or the changed asset
 2. `input.frameBegin` — latch presses that happened since the last frame
-3. N fixed ticks: `input.tickBegin` (sample devices or replay) → `moon._tick(dt)`
+3. N fixed ticks: `input.tickBegin` (sample devices or replay) → background job results (HTTP...)
+   handed to Lua in request order (`src/core/jobs.zig`) → `moon._tick(dt)`
 4. `moon._frame(dt)`
 5. `gfx.beginFrame` (bind the virtual canvas) → `moon._draw(alpha)` → `gfx.endFrame` (post chain,
    present scaled to the window, then text queued under `hires_text`) → `moon._overlay()` in window space
@@ -89,11 +90,42 @@ blending and would otherwise darken translucent areas against the clear color.
 
 ## Determinism
 
+A simulation must compute the same bits on every run and on every target (desktop and wasm): replays,
+lockstep/rollback multiplayer and server re-simulation depend on it.
+
 - fixed ticks (`tick_rate`), interpolated drawing (`alpha`)
 - `moon.seed` seeds `math.random`, `moon.rng` default stream, camera shake, particle emitters
 - `moon.rng.new(seed)` gives independent streams whose state can be saved
-- `--record`/`--replay` store per-tick action states, mouse data and raw key/pad presses; if the game
+- transcendental math is ours, not the C library's: `src/core/detmath.zig` (musl's sin/cos/tan/exp/
+  log/log2/log10 as ported in Zig's compiler_rt, Go's pow). The Lua sources are compiled with
+  `-Dsin=moon_sin` etc. and `-ffp-contract=off` (no FMA on desktop that wasm would not do), and
+  `math.log` is replaced so Windows (Lua's C89 mode) and the web take the same path
+- Lua's string-hash seed is fixed (`luai_makeseed`), so `pairs()` over string keys visits them in the
+  same order on every run; iterating tables keyed by tables/functions still depends on addresses
+- background jobs complete inline in deterministic runs (`--record`, `--replay`, `--frames`, headless),
+  so their results arrive at the tick after the request
+- `--record`/`--replay` store per-tick action states, mouse data and raw key/pad presses, and async
+  results (`event http <seq> <moon.pack bytes>`), so a replay never touches the network; if the game
   defines `moon.hash()`, its value is stored every 60 ticks and checked on replay
+- `tests/determinism` hashes math, easing, random streams, physics and path finding; `zig build test`
+  runs it, and the same hash must come out of `zig build web-smoke -Dgame=tests/determinism`
+
+## Background jobs and threads
+
+`src/core/jobs.zig` runs work that must not stall a frame (HTTP requests; asset decoding) on worker
+threads and delivers the results at the start of a tick, sorted by request number. On the web, jobs run
+inline or are completed from JavaScript (`src/web/moon_lib.js`: fetch). Per-VM engine state
+(`engine.L`, the tick clock, error buffers, the default random stream, `moon.pack` buffers) is
+thread-local, and the shared parts (log ring, file watching, the string arena) are locked, so several
+Lua VMs can run on several threads (server rooms); `src/lua/vm_threads_test.zig` checks that 64 VMs on
+8 threads compute what one VM computes.
+
+## Plain data (`moon.pack`)
+
+`moon.pack` encodes Lua values as deterministic MessagePack (sorted map keys, floats kept apart from
+integers), so equal data gives equal bytes: comparing encodings is a change test, and `hash` is stable
+across runs and targets. `copy`, `equal`, `diff` and `patch` work on the same plain-data model; saves,
+network snapshots/deltas, rollback and undo build on them.
 
 ## Web
 

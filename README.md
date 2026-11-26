@@ -28,7 +28,7 @@ zig build run -- examples/platformer
 
 | Area | What you get |
 |---|---|
-| Runtime | One executable runs any game folder or `.pak`; hot reload of Lua and assets; error screen with traceback; fixed-step update with interpolation; deterministic input recording/replay with state-hash verification |
+| Runtime | One executable runs any game folder or `.pak`; hot reload of Lua, data, maps and assets; error screen with traceback; fixed-step update with interpolation; deterministic input recording/replay with state-hash verification; bit-identical simulation on desktop and web (own math library, fixed hash seed) |
 | Graphics | Virtual resolution with pixel-perfect scaling, sprites, quads, sprite batches, shapes, transforms, canvases, blend modes, scissor, shaders in a portable `effect()` dialect (GL 3.3 and WebGL), post-processing chain, screenshots |
 | Text | TTF fonts with glyphs rasterized on demand at the exact size drawn (CJK works out of the box; system font fallback on desktop), optional window-resolution text for low-resolution games (`hires_text`), outlines, wrapping, alignment |
 | Input | Action mapping over keyboard/mouse/gamepads, tick-accurate edges, input buffering, analog axes with deadzone, rebinding helper, text input, touch |
@@ -39,7 +39,8 @@ zig build run -- examples/platformer
 | Action & hit feel | Frame-data movesets with hit/cancel windows, i-frames, armor and root motion, input buffer and a priority move graph (`moon.action`); hitstop, slow motion, hit flash, view kick/zoom, impact frames, damage popups, afterimages (`moon.feel`) |
 | Game structure | Scenes, ECS, timers and coroutine scripts, tweens, events, classes, undo/redo, cutscenes |
 | Narrative | Dialogue graphs with conditions/actions, story blackboard with arcs, localization with plurals, typewriter dialogue box |
-| Data & saves | JSON, data tables with schema/reference validation, atomic checksummed saves with backup and migrations, settings |
+| Data & saves | JSON, deterministic binary encoding with deep copy/equal/diff/patch and stable hashes (`moon.pack`), data tables with schema/reference validation, atomic checksummed saves with backup and migrations, settings |
+| Online | Asynchronous HTTP(S) requests (`moon.http`; worker threads on desktop, fetch on the web; responses recorded for replays), `wait.await` in coroutine scripts |
 | UI | Immediate-mode UI (mouse/keyboard/gamepad), nine-slice skins, debug overlay with console, stats, shape view |
 | Shipping | Windows executable, single-file packed games, Web (wasm) bundles, headless mode for tests/CI |
 

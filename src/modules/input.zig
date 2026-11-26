@@ -121,6 +121,11 @@ var replay_names: std.ArrayList([]const u8) = .empty;
 var replay_pos: usize = 0;
 pub var replay_mismatch: ?u64 = null;
 var rec_path: ?[]const u8 = null;
+/// Results of async work (HTTP responses, ...) by kind and request number, so a replay does not
+/// depend on the network: recorded when delivered, fed back instead of doing the work.
+const Event = struct { kind: []const u8, seq: u64, data: []u8 };
+var rec_events: std.ArrayList(Event) = .empty;
+var replay_events: std.ArrayList(Event) = .empty;
 pub var rec_seed: i64 = 0;
 
 // ---------------------------------------------------------------- name parsing
@@ -392,6 +397,22 @@ pub fn snapshotActionNames() void {
     while (it.next()) |e| rec_names.append(engine.gpa, e.key_ptr.*) catch {};
 }
 
+/// Store the result of async request `seq` (`kind` must be a static string, e.g. "http").
+pub fn recordEvent(kind: []const u8, seq: u64, data: []const u8) void {
+    if (!recording) return;
+    const copy = engine.gpa.dupe(u8, data) catch return;
+    rec_events.append(engine.gpa, .{ .kind = kind, .seq = seq, .data = copy }) catch engine.gpa.free(copy);
+}
+
+/// The recorded result of async request `seq`, when replaying.
+pub fn replayEvent(kind: []const u8, seq: u64) ?[]const u8 {
+    if (!replaying) return null;
+    for (replay_events.items) |e| {
+        if (e.seq == seq and std.mem.eql(u8, e.kind, kind)) return e.data;
+    }
+    return null;
+}
+
 pub fn recordHash(at_tick: u64, hash: u64) void {
     if (recording) rec_hashes.put(engine.gpa, at_tick, hash) catch {};
     if (replaying) {
@@ -411,6 +432,7 @@ pub fn recordHash(at_tick: u64, hash: u64) void {
 ///   raw button codes: keys 1..511 (raylib key codes, e.g. 256 = escape, 32 = space),
 ///   gamepad buttons 1000 + pad * 32 + button
 ///   hash <tick> <hex>
+///   event <kind> <seq> <hex bytes>     (async results, e.g. HTTP responses as moon.pack data)
 pub fn saveRecording() void {
     if (!recording) return;
     const path = rec_path orelse return;
@@ -438,6 +460,7 @@ pub fn saveRecording() void {
     while (hit.next()) |k| ticks.append(w, k.*) catch return;
     std.mem.sort(u64, ticks.items, {}, std.sort.asc(u64));
     for (ticks.items) |tk| out.print(w, "hash {d} {x}\n", .{ tk, rec_hashes.get(tk).? }) catch return;
+    for (rec_events.items) |e| out.print(w, "event {s} {d} {x}\n", .{ e.kind, e.seq, e.data }) catch return;
     std.Io.Dir.cwd().writeFile(engine.io, .{ .sub_path = path, .data = out.items }) catch |e| {
         log.err("cannot write recording {s}: {s}", .{ path, @errorName(e) });
         return;
@@ -466,6 +489,19 @@ pub fn loadReplay(path: []const u8) !void {
         if (ln.len == 0) continue;
         var t = std.mem.tokenizeScalar(u8, ln, ' ');
         const first = t.next() orelse continue;
+        if (std.mem.eql(u8, first, "event")) {
+            const kind = t.next() orelse continue;
+            const seq = try std.fmt.parseInt(u64, t.next() orelse continue, 10);
+            const hex = t.next() orelse "";
+            if (hex.len % 2 != 0) return error.BadRecording;
+            const bytes = try engine.gpa.alloc(u8, hex.len / 2);
+            _ = std.fmt.hexToBytes(bytes, hex) catch {
+                engine.gpa.free(bytes);
+                return error.BadRecording;
+            };
+            try replay_events.append(engine.gpa, .{ .kind = engine.dupe(kind), .seq = seq, .data = bytes });
+            continue;
+        }
         if (std.mem.eql(u8, first, "hash")) {
             const at = try std.fmt.parseInt(u64, t.next() orelse continue, 10);
             const h = try std.fmt.parseInt(u64, t.next() orelse continue, 16);
@@ -496,6 +532,10 @@ pub fn loadReplay(path: []const u8) !void {
 
 pub fn replayDone() bool {
     return replaying and replay_pos >= replay_frames.items.len;
+}
+
+pub fn isRecording() bool {
+    return recording;
 }
 
 pub fn isReplaying() bool {
@@ -880,6 +920,10 @@ pub fn shutdown() void {
     replay_frames.clearAndFree(engine.gpa);
     replay_values.clearAndFree(engine.gpa);
     replay_names.clearAndFree(engine.gpa);
+    for (rec_events.items) |e| engine.gpa.free(e.data);
+    rec_events.clearAndFree(engine.gpa);
+    for (replay_events.items) |e| engine.gpa.free(e.data);
+    replay_events.clearAndFree(engine.gpa);
     recording = false;
     replaying = false;
 }

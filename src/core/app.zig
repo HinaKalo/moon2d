@@ -20,6 +20,7 @@ const gfx = @import("../modules/gfx.zig");
 const font = @import("../modules/font.zig");
 const input = @import("../modules/input.zig");
 const hooks = @import("../modules/hooks.zig");
+const jobs = @import("jobs.zig");
 
 var state: enum { booting, running, failed } = .booting;
 var accumulator: f64 = 0;
@@ -158,6 +159,7 @@ fn stopLua() void {
     }
     c.lua_pop(l, 1);
     vm.destroy(l);
+    jobs.onLuaReload();
     input.onLuaReload();
     hooks.onLuaReload();
 }
@@ -181,12 +183,26 @@ fn fail() void {
     }
 }
 
+/// Background job results (HTTP...) reach Lua at the start of a tick.
+fn deliverJobs() void {
+    const l = engine.L orelse return;
+    jobs.deliver(l) catch fail();
+}
+
 fn call(name: [:0]const u8, args: []const f64) void {
     const l = engine.L orelse return;
     _ = vm.callMoon(l, name, args) catch fail();
 }
 
 // ---------------------------------------------------------------- frame
+fn reloadsGame(path: []const u8) bool {
+    const ext = std.fs.path.extension(path);
+    for ([_][]const u8{ ".lua", ".json", ".ldtk", ".tmj", ".tmx", ".csv", ".tsv" }) |e| {
+        if (std.ascii.eqlIgnoreCase(ext, e)) return true;
+    }
+    return false;
+}
+
 fn pollHotReload(dt: f64) void {
     if (!engine.conf.hot_reload or engine.is_web or engine.headless) return;
     reload_timer += dt;
@@ -196,7 +212,8 @@ fn pollHotReload(dt: f64) void {
     defer engine.gpa.free(changed);
     var lua_changed = false;
     for (changed) |p| {
-        if (std.mem.endsWith(u8, p, ".lua")) {
+        if (reloadsGame(p)) {
+            // scripts, and data the game reads when it loads (tables, maps): restart the VM
             log.info("changed: {s}", .{p});
             lua_changed = true;
         } else {
@@ -251,7 +268,8 @@ fn frameStep() void {
                 input.tickBegin();
                 engine.tick += 1;
                 engine.time += engine.tick_dt;
-                call("_tick", &.{engine.tick_dt});
+                deliverJobs();
+                if (state == .running) call("_tick", &.{engine.tick_dt});
                 accumulator -= engine.tick_dt;
                 n += 1;
             }
@@ -260,7 +278,8 @@ fn frameStep() void {
             input.tickBegin();
             engine.tick += 1;
             engine.time += dt;
-            call("_tick", &.{dt});
+            deliverJobs();
+            if (state == .running) call("_tick", &.{dt});
             engine.alpha = 1;
         }
         if (state == .running) call("_frame", &.{dt});
@@ -337,6 +356,7 @@ fn drawErrorScreen() void {
 pub fn run() u8 {
     engine.headless = engine.run_opts.headless;
     deterministic = engine.run_opts.frames != null or engine.run_opts.record != null or engine.run_opts.replay != null or engine.headless;
+    jobs.synchronous = deterministic;
     if (engine.run_opts.replay) |p| {
         input.loadReplay(p) catch |e| {
             log.err("cannot load replay {s}: {s}", .{ p, @errorName(e) });
@@ -369,6 +389,7 @@ fn shutdown() void {
         _ = vm.callMoon(l, "_quit", &.{}) catch {};
         vm.destroy(l);
     }
+    jobs.shutdown();
     input.shutdown();
     hooks.shutdown();
     gfx.shutdown();

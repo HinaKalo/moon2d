@@ -19,6 +19,10 @@ const vfs_mod = @import("core/vfs.zig");
 const docs = @import("tools/docs.zig");
 const web = @import("core/web.zig");
 
+comptime {
+    _ = @import("core/detmath.zig"); // moon_sin, moon_pow, ... for the Lua sources
+}
+
 pub fn main(init: std.process.Init) u8 {
     engine.init(init.gpa, init.io);
     defer engine.arena_state.deinit();

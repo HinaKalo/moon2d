@@ -22,6 +22,8 @@ pub const all = .{
     @import("tilemap.zig"),
     @import("path.zig"),
     @import("fx.zig"),
+    @import("pack.zig"),
+    @import("http.zig"),
 };
 
 pub fn openAll(l: *c.State) void {

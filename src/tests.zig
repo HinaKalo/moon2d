@@ -5,7 +5,9 @@ const engine = @import("core/engine.zig");
 test {
     engine.init(std.testing.allocator, std.testing.io);
     std.testing.refAllDecls(@import("core/vfs.zig"));
+    std.testing.refAllDecls(@import("core/detmath.zig"));
     std.testing.refAllDecls(@import("lua/bind_test.zig"));
+    std.testing.refAllDecls(@import("lua/vm_threads_test.zig"));
     std.testing.refAllDecls(@import("modules/index.zig"));
     std.testing.refAllDecls(@import("modules/font.zig"));
     std.testing.refAllDecls(@import("modules/input.zig"));

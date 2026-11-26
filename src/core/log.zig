@@ -1,5 +1,6 @@
 //! Logging: stderr + an in-memory ring buffer the debug console reads.
 const std = @import("std");
+const util = @import("util.zig");
 
 pub const Level = enum { debug, info, warn, err };
 
@@ -20,9 +21,13 @@ var lines: [ring_size]Line = @splat(.{});
 var head: usize = 0;
 var count: usize = 0;
 pub var min_level: Level = .debug;
+/// Logging happens from VM threads too (server rooms).
+var ring_lock: util.SpinLock = .{};
 
 pub fn write(level: Level, msg: []const u8) void {
     if (@backingInt(level) < @backingInt(min_level)) return;
+    ring_lock.lock();
+    defer ring_lock.unlock();
     var it = std.mem.splitScalar(u8, msg, '\n');
     while (it.next()) |part| {
         var line = &lines[head];

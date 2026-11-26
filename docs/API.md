@@ -401,6 +401,27 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `:set_ambient` | `c: color` | `` | Darkness color where no light reaches. |
 | `:draw` | `ox?: number, oy?: number, zoom?: number` | `` | Multiply the lighting over the current target. World point (x, y) maps to (x*zoom + ox, y*zoom + oy) — pass the camera's view (call outside the camera transform). |
 
+## moon.pack
+
+| function | params | returns | description |
+|---|---|---|---|
+| `encode` | `value: any, opts?: {skip?: boolean}` | `string` | Encode a value as deterministic MessagePack bytes (map keys sorted, floats kept apart from integers). `skip` drops functions/userdata instead of raising. |
+| `decode` | `bytes: string` | `any` | Decode bytes from `encode` (any MessagePack without extension types). Raises on malformed input. |
+| `hash` | `value: any, opts?: {skip?: boolean}` | `integer` | Stable 64-bit hash of a value's encoding (same on every run and target). |
+| `equal` | `a: any, b: any` | `boolean` | Deep equality of plain data: tables compared by content, 1 and 1.0 are different. |
+| `copy` | `value: any` | `any` | Deep copy of a table (metatables are kept, nested tables copied). Other values are returned as is. |
+| `diff` | `old: table, new: table` | `table?` | Changes that turn `old` into `new`: {set = {k = v}, del = {k...}, sub = {k = nested diff}}, or nil when equal. Values in `set` are shared with `new`. |
+| `patch` | `target: table, diff: table` | `table` | Apply a diff from `diff` to `target` in place (set values are copied) and return it. |
+
+## moon.http
+
+| function | params | returns | description |
+|---|---|---|---|
+| `request` | `opts: {url: string, method?: string, headers?: table<string, string>, body?: string, json?: any, decode?: 'json'}, callback?: fun(res: {ok: boolean, status: integer, body: string, data?: any, error?: string, id: integer})` | `integer` | Start a request; `callback(res)` runs at the start of a later tick. `json` sends a value as a JSON body; `decode = 'json'` fills res.data. Returns the request id. |
+| `get` | `url: string, callback?: fun(res: table)` | `integer` | GET request (see request). |
+| `post` | `url: string, body: string\|table, callback?: fun(res: table)` | `integer` | POST a string, or a table as JSON (see request). |
+| `pending` | `` | `integer` | Requests (and other background jobs) not delivered yet. |
+
 ## Runtime modules
 
 Loaded on first use as `moon.<name>`. Sources (usage notes at the top of each file) live in `src/runtime/moon/` and are exported to `docs/runtime/moon/` for editor completion.

@@ -26,10 +26,21 @@ pub fn build(b: *std.Build) !void {
     });
     lua_mod.addIncludePath(lua_dep.path("src"));
     // Lua's error handling is setjmp/longjmp; on the web it must be lowered by the emscripten SjLj pass.
+    // Determinism: no a*b+c may be contracted into an FMA (the desktop CPU has FMA, wasm does not),
+    // and the transcendental functions are renamed to the ones in src/core/detmath.zig (below), so
+    // scripts compute the same bits on every target.
     const lua_flags: []const []const u8 = if (is_web)
-        &.{ "-std=gnu99", "-fno-sanitize=undefined", "-mllvm", "-enable-emscripten-sjlj" }
+        &.{ "-std=gnu99", "-fno-sanitize=undefined", "-ffp-contract=off", "-mllvm", "-enable-emscripten-sjlj" }
     else
-        &.{ "-std=gnu99", "-fno-sanitize=undefined" };
+        &.{ "-std=gnu99", "-fno-sanitize=undefined", "-ffp-contract=off" };
+    // The rename also applies to <math.h>'s prototypes, which then declare the moon_ functions.
+    inline for (.{ "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "exp", "log", "log2", "log10", "pow" }) |f| {
+        lua_mod.addCMacro(f, "moon_" ++ f);
+    }
+    // Lua seeds its string hash from the clock and from addresses (ASLR), which changes the order of
+    // pairs() over string keys from run to run and between targets. A fixed seed makes table
+    // iteration reproducible, so replays and lockstep simulations stay in sync.
+    lua_mod.addCMacro("luai_makeseed(L)", "0x6d6f6f6eu");
     lua_mod.addCSourceFiles(.{ .root = lua_dep.path("src"), .files = &lua_sources, .flags = lua_flags });
     switch (target.result.os.tag) {
         .windows => {},
@@ -98,9 +109,13 @@ pub fn build(b: *std.Build) !void {
     const lua_tests = b.addRunArtifact(exe);
     lua_tests.addArgs(&.{ "--headless", "--test", "tests/lua" });
 
+    // the same simulation must hash the same on every target (run it under web-smoke too)
+    const determinism = b.addRunArtifact(exe);
+    determinism.addArgs(&.{ "tests/determinism", "--headless", "--frames", "2" });
     const test_step = b.step("test", "Run Zig unit tests and headless Lua tests");
     test_step.dependOn(&run_unit.step);
     test_step.dependOn(&lua_tests.step);
+    test_step.dependOn(&determinism.step);
 
     // ---------------------------------------------------------------- tooling
     const types_cmd = b.addRunArtifact(exe);
@@ -149,6 +164,8 @@ fn buildWeb(
         .total_memory = 64 * 1024 * 1024,
     });
     try settings.put("EXPORTED_RUNTIME_METHODS", "['ccall','FS','IDBFS']");
+    // called from src/web/moon_lib.js
+    try settings.put("EXPORTED_FUNCTIONS", "['_main','_malloc','_free','_moon_http_done']");
     try settings.put("STACK_SIZE", "1048576");
     // Debug Zig code calls @returnAddress() (allocator bookkeeping), which emscripten only supports
     // with the offset converter.
@@ -159,18 +176,22 @@ fn buildWeb(
         .flags = flags,
         .settings = settings,
         .shell_file_path = b.path("src/web/shell.html"),
+        .js_library_path = b.path("src/web/moon_lib.js"),
         // one folder per game: zig-out/web/<game_dir basename>/index.html
         .install_dir = .{ .custom = b.fmt("web/{s}", .{std.fs.path.basename(game_dir)}) },
         .preload_paths = &.{.{ .src_path = b.path(game_dir), .virtual_path = "/game" }},
         .out_file_name = "index.html",
     });
-    // emcc.py can't be spawned directly on Windows; use emcc.bat (same fix as raylib-zig).
-    if (@import("builtin").os.tag == .windows) {
-        for (emcc_step.dependencies.items) |dep| {
-            const run = dep.cast(std.Build.Step.Run) orelse continue;
+    for (emcc_step.dependencies.items) |dep| {
+        const run = dep.cast(std.Build.Step.Run) orelse continue;
+        // emcc.py can't be spawned directly on Windows; use emcc.bat (same fix as raylib-zig).
+        if (@import("builtin").os.tag == .windows) {
             run.argv.items[0].lazy_path.lazy_path = try emsdk.path(b, "upstream/emscripten/emcc.bat");
-            break;
         }
+        // The game folder is passed to --preload-file as a plain path, so the build cache does not
+        // see edits to the game's files: always re-run the link step.
+        run.has_side_effects = true;
+        break;
     }
     _ = raylib_dep;
     b.getInstallStep().dependOn(emcc_step);

@@ -7,6 +7,7 @@
 --     wait(1); print("one second later")
 --     wait.frames(3)
 --     wait.until_(function() return door.open end)
+--     local res = wait.await(moon.http.get, url)       -- callback-style call, straight-line code
 --   end)
 --
 -- The default group is updated by the engine every tick. Create private groups with
@@ -44,7 +45,8 @@ function Group:during(duration, fn, after_fn)
   return add(self, { kind = "during", t = 0, delay = duration, fn = fn, after = after_fn })
 end
 
----Run a coroutine script. The function receives `wait`: wait(seconds), wait.frames(n), wait.until_(cond).
+---Run a coroutine script. The function receives `wait`: wait(seconds), wait.frames(n), wait.until_(cond),
+---wait.await(fn, ...) (calls fn(..., callback) and returns what the callback got).
 function Group:script(fn, ...)
   local t = { kind = "script", t = 0, wait = 0, frames = 0 }
   local wait = setmetatable({
@@ -55,6 +57,22 @@ function Group:script(fn, ...)
     until_ = function(cond)
       t.cond = cond
       coroutine.yield()
+    end,
+    -- call a callback-style function (callback last) and wait for its callback:
+    --   local res = wait.await(moon.http.get, url)
+    await = function(fn, ...)
+      local res, done
+      local args = table.pack(...)
+      args.n = args.n + 1
+      args[args.n] = function(...)
+        res, done = table.pack(...), true
+      end
+      fn(table.unpack(args, 1, args.n))
+      if not done then
+        t.cond = function() return done end
+        coroutine.yield()
+      end
+      return table.unpack(res, 1, res.n)
     end,
   }, {
     __call = function(_, seconds)

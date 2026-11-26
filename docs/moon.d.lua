@@ -1482,6 +1482,75 @@ function Lights:set_ambient(c) end
 ---@param zoom? number
 function Lights:draw(ox, oy, zoom) end
 
+---@class moon.pack
+moon.pack = {}
+
+---Encode a value as deterministic MessagePack bytes (map keys sorted, floats kept apart from integers). `skip` drops functions/userdata instead of raising.
+---@param value any
+---@param opts? {skip?: boolean}
+---@return string
+function moon.pack.encode(value, opts) end
+
+---Decode bytes from `encode` (any MessagePack without extension types). Raises on malformed input.
+---@param bytes string
+---@return any
+function moon.pack.decode(bytes) end
+
+---Stable 64-bit hash of a value's encoding (same on every run and target).
+---@param value any
+---@param opts? {skip?: boolean}
+---@return integer
+function moon.pack.hash(value, opts) end
+
+---Deep equality of plain data: tables compared by content, 1 and 1.0 are different.
+---@param a any
+---@param b any
+---@return boolean
+function moon.pack.equal(a, b) end
+
+---Deep copy of a table (metatables are kept, nested tables copied). Other values are returned as is.
+---@param value any
+---@return any
+function moon.pack.copy(value) end
+
+---Changes that turn `old` into `new`: {set = {k = v}, del = {k...}, sub = {k = nested diff}}, or nil when equal. Values in `set` are shared with `new`.
+---@param old table
+---@param new table
+---@return table?
+function moon.pack.diff(old, new) end
+
+---Apply a diff from `diff` to `target` in place (set values are copied) and return it.
+---@param target table
+---@param diff table
+---@return table
+function moon.pack.patch(target, diff) end
+
+---@class moon.http
+moon.http = {}
+
+---Start a request; `callback(res)` runs at the start of a later tick. `json` sends a value as a JSON body; `decode = 'json'` fills res.data. Returns the request id.
+---@param opts {url: string, method?: string, headers?: table<string, string>, body?: string, json?: any, decode?: 'json'}
+---@param callback? fun(res: {ok: boolean, status: integer, body: string, data?: any, error?: string, id: integer})
+---@return integer
+function moon.http.request(opts, callback) end
+
+---GET request (see request).
+---@param url string
+---@param callback? fun(res: table)
+---@return integer
+function moon.http.get(url, callback) end
+
+---POST a string, or a table as JSON (see request).
+---@param url string
+---@param body string|table
+---@param callback? fun(res: table)
+---@return integer
+function moon.http.post(url, body, callback) end
+
+---Requests (and other background jobs) not delivered yet.
+---@return integer
+function moon.http.pending() end
+
 -- Lua runtime modules (sources exported to ./runtime for LuaLS)
 moon.bt = require("moon.bt")
 moon.ui = require("moon.ui")

@@ -11,6 +11,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Dir = Io.Dir;
+const util = @import("util.zig");
 
 pub const pak_magic = "MPAK";
 pub const fuse_magic = "MPAKEND!";
@@ -32,6 +33,8 @@ pub const Vfs = struct {
     save_dir: ?Dir = null,
     /// path -> mtime (ns) for every file read from a directory mount (hot reload).
     watched: std.StringHashMapUnmanaged(i96) = .empty,
+    /// `watched` is updated on every read, and VM threads read files too.
+    watch_lock: util.SpinLock = .{},
 
     pub fn init(gpa: std.mem.Allocator, io: Io) Vfs {
         return .{ .gpa = gpa, .io = io };
@@ -232,6 +235,8 @@ pub const Vfs = struct {
     // ------------------------------------------------------------ hot reload
     fn watch(self: *Vfs, dir: Dir, path: []const u8) void {
         const st = dir.statFile(self.io, path, .{}) catch return;
+        self.watch_lock.lock();
+        defer self.watch_lock.unlock();
         const gop = self.watched.getOrPut(self.gpa, path) catch return;
         if (!gop.found_existing) gop.key_ptr.* = self.gpa.dupe(u8, path) catch {
             _ = self.watched.remove(path);
@@ -257,6 +262,8 @@ pub const Vfs = struct {
 
     /// Collect watched paths whose mtime changed since last read. Updates the stored mtimes.
     pub fn changedFiles(self: *Vfs, alloc: std.mem.Allocator) ![][]const u8 {
+        self.watch_lock.lock();
+        defer self.watch_lock.unlock();
         var out: std.ArrayList([]const u8) = .empty;
         var it = self.watched.iterator();
         while (it.next()) |e| {

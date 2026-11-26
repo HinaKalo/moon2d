@@ -7,12 +7,13 @@ const engine = @import("../core/engine.zig");
 const log = @import("../core/log.zig");
 const runtime = @import("../runtime/index.zig");
 const modules = @import("../modules/index.zig");
+const detmath = @import("../core/detmath.zig");
 
 pub const L = *c.State;
 
 /// Last error message (with traceback) of a failed protected call.
-var err_storage: [8192]u8 = undefined;
-pub var last_error: []const u8 = "";
+threadlocal var err_storage: [8192]u8 = undefined;
+pub threadlocal var last_error: []const u8 = "";
 
 fn setError(msg: []const u8) void {
     const n = @min(msg.len, err_storage.len);
@@ -216,6 +217,20 @@ fn luaDofile(ls: ?*c.State) callconv(.c) c_int {
     return c.lua_gettop(l) - base;
 }
 
+/// math.log(x [, base]). Lua's own version takes a different path on Windows (built as C89:
+/// log(x)/log(2)) than elsewhere (log2(x)), so the same script would get different bits.
+fn mathLog(ls: ?*c.State) callconv(.c) c_int {
+    const l = ls.?;
+    const x = c.luaL_checknumber(l, 1);
+    const t = c.lua_type(l, 2);
+    const r = if (t == c.TNONE or t == c.TNIL) detmath.log(x) else blk: {
+        const base = c.luaL_checknumber(l, 2);
+        break :blk if (base == 2) detmath.log2(x) else if (base == 10) detmath.log10(x) else detmath.log(x) / detmath.log(base);
+    };
+    c.lua_pushnumber(l, r);
+    return 1;
+}
+
 // ---------------------------------------------------------------- state creation
 pub fn create() !L {
     const l = c.luaL_newstate() orelse return error.OutOfMemory;
@@ -228,6 +243,10 @@ pub fn create() !L {
     c.lua_setglobal(l, "loadfile");
     c.lua_pushcfunction(l, luaDofile);
     c.lua_setglobal(l, "dofile");
+    _ = c.lua_getglobal(l, "math");
+    c.lua_pushcfunction(l, mathLog);
+    c.lua_setfield(l, -2, "log");
+    c.lua_pop(l, 1);
 
     // package.searchers = { preload, vfs }
     _ = c.lua_getglobal(l, "package");

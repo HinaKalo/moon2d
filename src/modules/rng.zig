@@ -5,6 +5,7 @@ const std = @import("std");
 const engine = @import("../core/engine.zig");
 const bind = @import("../lua/bind.zig");
 const c = @import("../lua/c.zig");
+const detmath = @import("../core/detmath.zig");
 
 pub const lua_name = "rng";
 pub const lua_types = .{Rng};
@@ -95,7 +96,8 @@ pub const Rng = struct {
     fn normal(self: *Rng, mean: ?f64, sd: ?f64) f64 {
         const u_1 = @max(self.unit(), 1e-300);
         const u_2 = self.unit();
-        const z = @sqrt(-2 * @log(u_1)) * @cos(std.math.tau * u_2);
+        // detmath: the same value on desktop and web (replays, rollback)
+        const z = @sqrt(-2 * detmath.log(u_1)) * detmath.cos(std.math.tau * u_2);
         return (mean orelse 0) + z * (sd orelse 1);
     }
     fn pick(l: *c.State, self: *Rng, t: bind.Table) bind.Pushed {
@@ -205,7 +207,8 @@ pub fn perlin(x_in: f64, y_in: f64, z_in: f64) f64 {
 }
 
 // ---------------------------------------------------------------- Lua API
-var default_rng: Rng = Rng.init(0);
+/// One default stream per VM thread (server rooms run their own VMs).
+threadlocal var default_rng: Rng = Rng.init(0);
 
 pub const lua_api = .{
     .new = new,

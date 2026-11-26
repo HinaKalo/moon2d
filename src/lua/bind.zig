@@ -40,8 +40,8 @@ pub const Pushed = struct { n: c_int };
 pub const Rest = struct { first: c_int, count: c_int };
 
 // ---------------------------------------------------------------- error message plumbing
-var err_buf: [1024]u8 = undefined;
-var err_len: usize = 0;
+threadlocal var err_buf: [1024]u8 = undefined;
+threadlocal var err_len: usize = 0;
 
 /// Set a formatted error message and return error.Lua; the wrapper raises it in Lua.
 pub fn fail(comptime fmt: []const u8, args: anytype) error{Lua} {

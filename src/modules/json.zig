@@ -183,6 +183,14 @@ fn hasArrayMarker(l: *c.State, idx: c_int) bool {
     return std.mem.eql(u8, s, "array");
 }
 
+/// Encode the value at `idx` as compact JSON into a new buffer (the caller frees it).
+pub fn encodeOwned(l: *c.State, idx: c_int) ![]u8 {
+    var e: Encoder = .{ .l = l, .pretty = false };
+    errdefer e.out.deinit(engine.gpa);
+    try e.value(c.lua_absindex(l, idx));
+    return e.out.toOwnedSlice(engine.gpa);
+}
+
 fn encode(l: *c.State, v: bind.Any, pretty: ?bool) !bind.Pushed {
     var e: Encoder = .{ .l = l, .pretty = pretty orelse false };
     defer e.out.deinit(engine.gpa);
