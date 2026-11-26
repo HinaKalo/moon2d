@@ -95,7 +95,8 @@ fn openWindow() void {
         return;
     }
     rl.setWindowMinSize(@min(w, conf.width), @min(h, conf.height));
-    if (conf.fps > 0) rl.setTargetFPS(conf.fps);
+    // The browser callback owns pacing. Raylib's wait uses emscripten_sleep.
+    if (engine.is_web) rl.setTargetFPS(0) else if (conf.fps > 0) rl.setTargetFPS(conf.fps);
     // Esc should not close the game unless asked for
     rl.setExitKey(.null);
     if (conf.exit_key) |k| {
@@ -208,7 +209,8 @@ fn pollHotReload(dt: f64) void {
 }
 
 fn frameStep() void {
-    if (engine.canDraw() and rl.windowShouldClose()) engine.quit_requested = true;
+    // Raylib's web WindowShouldClose sleeps; Emscripten invokes this callback instead.
+    if (!engine.is_web and engine.canDraw() and rl.windowShouldClose()) engine.quit_requested = true;
     if (engine.is_web and web.saveFsState() == 0) {
         // wait for IndexedDB before running the game
         rl.beginDrawing();
