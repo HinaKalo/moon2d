@@ -3,6 +3,7 @@
 const std = @import("std");
 
 const files = .{
+    .{ "moon.action", @embedFile("moon/action.lua") },
     .{ "moon.anim", @embedFile("moon/anim.lua") },
     .{ "moon.bgm", @embedFile("moon/bgm.lua") },
     .{ "moon.boot", @embedFile("moon/boot.lua") },
@@ -15,6 +16,7 @@ const files = .{
     .{ "moon.dialogue", @embedFile("moon/dialogue.lua") },
     .{ "moon.ecs", @embedFile("moon/ecs.lua") },
     .{ "moon.event", @embedFile("moon/event.lua") },
+    .{ "moon.feel", @embedFile("moon/feel.lua") },
     .{ "moon.fsm", @embedFile("moon/fsm.lua") },
     .{ "moon.grid", @embedFile("moon/grid.lua") },
     .{ "moon.inspect", @embedFile("moon/inspect.lua") },

@@ -40,6 +40,10 @@ var cur_repeat: [max_keys]bool = @splat(false);
 var latch_mouse: [max_mouse]bool = @splat(false);
 var latch_pad: [max_pads][max_pad_buttons]bool = @splat(@splat(false));
 var wheel_acc: [2]f32 = .{ 0, 0 };
+/// tick at which each raw source was consumed (see consume)
+var key_consumed: [max_keys]i64 = @splat(-1);
+var mouse_consumed: [max_mouse]i64 = @splat(-1);
+var pad_consumed: [max_pads][max_pad_buttons]i64 = @splat(@splat(-1));
 var wheel_tick: [2]f32 = .{ 0, 0 };
 var text_buf: std.ArrayList(u8) = .empty;
 pub var deadzone: f32 = 0.25;
@@ -98,17 +102,21 @@ var actions: std.StringArrayHashMapUnmanaged(Action) = .empty;
 var tick_index: i64 = 0;
 
 // ---------------------------------------------------------------- recording / replay
-const RecFrame = struct { bits: u64, values_start: u32, mx: f32, my: f32, mouse: u8 };
+const RecFrame = struct { bits: u64, values_start: u32, mx: f32, my: f32, mouse: u8, raw_start: u32 = 0, raw_len: u16 = 0 };
+/// raw button codes in recordings: keys are 1..511, gamepad buttons 1000 + pad * 32 + button
+const pad_code_base = 1000;
 var recording = false;
 var replaying = false;
 var rec_frames: std.ArrayList(RecFrame) = .empty;
 var rec_values: std.ArrayList(f32) = .empty;
+var rec_raw: std.ArrayList(u16) = .empty;
 var rec_names: std.ArrayList([]const u8) = .empty;
 var rec_hashes: std.AutoHashMapUnmanaged(u64, u64) = .empty;
 /// what is being replayed (kept apart from what is being recorded, so both can run at once)
 var replay_hashes: std.AutoHashMapUnmanaged(u64, u64) = .empty;
 var replay_frames: std.ArrayList(RecFrame) = .empty;
 var replay_values: std.ArrayList(f32) = .empty;
+var replay_raw: std.ArrayList(u16) = .empty;
 var replay_names: std.ArrayList([]const u8) = .empty;
 var replay_pos: usize = 0;
 pub var replay_mismatch: ?u64 = null;
@@ -326,7 +334,13 @@ fn recordFrame() void {
     for (0..3) |b| if (cur.mouse[b]) {
         mb |= @as(u8, 1) << @intCast(b);
     };
-    rec_frames.append(engine.gpa, .{ .bits = bits, .values_start = start, .mx = cur.mx, .my = cur.my, .mouse = mb }) catch {};
+    const raw_start: u32 = @intCast(rec_raw.items.len);
+    for (1..max_keys) |k| if (cur.keys[k]) rec_raw.append(engine.gpa, @intCast(k)) catch {};
+    for (0..max_pads) |p| for (1..max_pad_buttons) |b| if (cur.pad[p][b]) {
+        rec_raw.append(engine.gpa, @intCast(pad_code_base + p * 32 + b)) catch {};
+    };
+    const raw_len: u16 = @intCast(rec_raw.items.len - raw_start);
+    rec_frames.append(engine.gpa, .{ .bits = bits, .values_start = start, .mx = cur.mx, .my = cur.my, .mouse = mb, .raw_start = raw_start, .raw_len = raw_len }) catch {};
 }
 
 fn applyReplayFrame() void {
@@ -342,6 +356,18 @@ fn applyReplayFrame() void {
     cur.mx = f.mx;
     cur.my = f.my;
     for (0..3) |b| cur.mouse[b] = (f.mouse >> @intCast(b)) & 1 == 1;
+    // raw keys / pad buttons (UI navigation, debug keys, key_pressed queries)
+    cur.keys = @splat(false);
+    cur.pad = @splat(@splat(false));
+    for (replay_raw.items[f.raw_start .. f.raw_start + f.raw_len]) |code| {
+        if (code < max_keys) {
+            cur.keys[code] = true;
+        } else if (code >= pad_code_base) {
+            const pc = code - pad_code_base;
+            if (pc / 32 < max_pads and pc % 32 < max_pad_buttons) cur.pad[pc / 32][pc % 32] = true;
+        }
+    }
+    for (0..max_keys) |k| cur_repeat[k] = cur.keys[k] and !prev.keys[k];
     for (replay_names.items, 0..) |name, i| {
         const a = actions.getPtr(name) orelse continue;
         const v = if (f.values_start + i < replay_values.items.len) replay_values.items[f.values_start + i] else 0;
@@ -355,6 +381,7 @@ pub fn startRecording(path: []const u8, seed: i64) void {
     rec_seed = seed;
     rec_frames.clearRetainingCapacity();
     rec_values.clearRetainingCapacity();
+    rec_raw.clearRetainingCapacity();
     rec_hashes.clearRetainingCapacity();
 }
 
@@ -380,7 +407,9 @@ pub fn recordHash(at_tick: u64, hash: u64) void {
 /// Text format (diff-friendly):
 ///   MOONREC1 <seed> <ticks>
 ///   actions <name> <name> ...
-///   <bits hex> <mx> <my> <mouse> <v1> <v2> ...   (one line per tick)
+///   <bits hex> <mx> <my> <mouse> <v1> <v2> ... [k<code>,<code>...]   (one line per tick)
+///   raw button codes: keys 1..511 (raylib key codes, e.g. 256 = escape, 32 = space),
+///   gamepad buttons 1000 + pad * 32 + button
 ///   hash <tick> <hex>
 pub fn saveRecording() void {
     if (!recording) return;
@@ -395,6 +424,12 @@ pub fn saveRecording() void {
         out.print(w, "{x} {d:.3} {d:.3} {d}", .{ f.bits, f.mx, f.my, f.mouse }) catch return;
         const end = if (fi + 1 < rec_frames.items.len) rec_frames.items[fi + 1].values_start else @as(u32, @intCast(rec_values.items.len));
         for (rec_values.items[f.values_start..end]) |v| out.print(w, " {d:.4}", .{v}) catch return;
+        if (f.raw_len > 0) {
+            out.appendSlice(w, " k") catch return;
+            for (rec_raw.items[f.raw_start .. f.raw_start + f.raw_len], 0..) |code, ci| {
+                out.print(w, "{s}{d}", .{ if (ci > 0) "," else "", code }) catch return;
+            }
+        }
         out.append(w, '\n') catch return;
     }
     var ticks: std.ArrayList(u64) = .empty;
@@ -426,6 +461,7 @@ pub fn loadReplay(path: []const u8) !void {
     while (nit.next()) |n| try replay_names.append(engine.gpa, engine.dupe(n));
     replay_frames.clearRetainingCapacity();
     replay_values.clearRetainingCapacity();
+    replay_raw.clearRetainingCapacity();
     while (lines.next()) |ln| {
         if (ln.len == 0) continue;
         var t = std.mem.tokenizeScalar(u8, ln, ' ');
@@ -441,8 +477,17 @@ pub fn loadReplay(path: []const u8) !void {
         const my = try std.fmt.parseFloat(f32, t.next() orelse "0");
         const mb = try std.fmt.parseInt(u8, t.next() orelse "0", 10);
         const start: u32 = @intCast(replay_values.items.len);
-        while (t.next()) |v| try replay_values.append(engine.gpa, try std.fmt.parseFloat(f32, v));
-        try replay_frames.append(engine.gpa, .{ .bits = bits, .values_start = start, .mx = mx, .my = my, .mouse = mb });
+        const raw_start: u32 = @intCast(replay_raw.items.len);
+        while (t.next()) |v| {
+            if (v[0] == 'k') {
+                var codes = std.mem.tokenizeScalar(u8, v[1..], ',');
+                while (codes.next()) |code| try replay_raw.append(engine.gpa, try std.fmt.parseInt(u16, code, 10));
+                continue;
+            }
+            try replay_values.append(engine.gpa, try std.fmt.parseFloat(f32, v));
+        }
+        const raw_len: u16 = @intCast(replay_raw.items.len - raw_start);
+        try replay_frames.append(engine.gpa, .{ .bits = bits, .values_start = start, .mx = mx, .my = my, .mouse = mb, .raw_start = raw_start, .raw_len = raw_len });
     }
     replaying = true;
     replay_pos = 0;
@@ -469,6 +514,7 @@ pub const lua_api = .{
     .value = value,
     .held = held,
     .consume = consume,
+    .consume_raw = consumeRaw,
     .axis = axis,
     .vector = vector,
     .key_down = keyDown,
@@ -481,6 +527,7 @@ pub const lua_api = .{
     .mouse_released = mouseReleased,
     .wheel = wheel,
     .pad_down = padDown,
+    .pad_pressed = padPressed,
     .pad_axis = padAxis,
     .pad_connected = padConnected,
     .pad_name = padName,
@@ -507,7 +554,8 @@ pub const lua_docs = .{
     .released = .{ "action: string", "boolean", "Action went up this tick." },
     .value = .{ "action: string", "number", "Analog value 0..1 (1 for digital sources)." },
     .held = .{ "action: string", "integer", "Number of ticks the action has been held (0 when up)." },
-    .consume = .{ "action: string", "", "Mark the current (buffered) press as used so `pressed` returns false until the next press." },
+    .consume = .{ "action: string", "", "Mark the current (buffered) press as used: `pressed` returns false until the next press, and the action's keys/buttons no longer report this press to raw queries (key_pressed, mouse_pressed, pad_pressed) this tick." },
+    .consume_raw = .{ "source: string", "", "Consume one raw source ('key:escape', 'pad:b', 'mouse:left') for this tick." },
     .axis = .{ "neg: string, pos: string", "number", "value(pos) - value(neg), in -1..1." },
     .vector = .{ "left: string, right: string, up: string, down: string", "number, number", "2D direction from four actions, length clamped to 1." },
     .key_down = .{ "key: string", "boolean", "Raw key held (not recorded in replays)." },
@@ -520,6 +568,7 @@ pub const lua_docs = .{
     .mouse_released = .{ "button?: 'left'|'right'|'middle'", "boolean", "Mouse button went up this tick." },
     .wheel = .{ "", "number, number", "Wheel movement since the previous tick (x, y)." },
     .pad_down = .{ "button: string, pad?: integer", "boolean", "Raw gamepad button (pad 1..4, default any)." },
+    .pad_pressed = .{ "button: string, pad?: integer", "boolean", "Raw gamepad button went down this tick (honors consume)." },
     .pad_axis = .{ "axis: 'leftx'|'lefty'|'rightx'|'righty'|'lt'|'rt', pad?: integer", "number", "Raw gamepad axis value." },
     .pad_connected = .{ "pad?: integer", "boolean", "Gamepad is connected (default pad 1)." },
     .pad_name = .{ "pad?: integer", "string?", "Gamepad name." },
@@ -607,9 +656,42 @@ fn held(name: []const u8) !u32 {
     return (try getAction(name)).held_ticks;
 }
 
+/// Mark the current press of an action as handled. The press also disappears from raw queries
+/// (key_pressed, key_repeat, mouse_pressed, pad_pressed) for the rest of this tick, so a menu opened
+/// by Esc does not see that same Esc as "back" in its first frame.
 fn consume(name: []const u8) !void {
     const a = try getAction(name);
     a.consumed_tick = tick_index;
+    for (a.sources.items) |s| consumeSource(s);
+}
+
+fn consumeSource(s: Source) void {
+    switch (s.kind) {
+        .key => key_consumed[s.code] = tick_index,
+        .key2 => {
+            key_consumed[s.code] = tick_index;
+            key_consumed[s.code2] = tick_index;
+        },
+        .mouse => mouse_consumed[s.code] = tick_index,
+        .pad => {
+            if (s.pad >= 0) {
+                pad_consumed[@intCast(s.pad)][s.code] = tick_index;
+            } else for (0..max_pads) |p| {
+                pad_consumed[p][s.code] = tick_index;
+            }
+        },
+        .axis_pos, .axis_neg => {},
+    }
+}
+
+/// Consume a raw source by name ("key:escape", "pad:b", "mouse:left", ...) for this tick.
+fn consumeRaw(spec: []const u8) !void {
+    const s = parseSource(spec) orelse return bind.fail("unknown input source '{s}'", .{spec});
+    consumeSource(s);
+}
+
+fn keyFree(k: u16) bool {
+    return key_consumed[k] != tick_index;
 }
 
 fn axis(neg: []const u8, pos: []const u8) !f32 {
@@ -636,9 +718,9 @@ fn keyDown(name: []const u8) !bool {
     return cur.keys[try keyCode(name)];
 }
 fn keyPressed(name: []const u8) !bool {
-    if (parseSource(name)) |s| if (s.kind == .key2) return s.value(&cur) > 0 and s.value(&prev) == 0;
+    if (parseSource(name)) |s| if (s.kind == .key2) return s.value(&cur) > 0 and s.value(&prev) == 0 and keyFree(s.code) and keyFree(s.code2);
     const k = try keyCode(name);
-    return cur.keys[k] and !prev.keys[k];
+    return cur.keys[k] and !prev.keys[k] and keyFree(k);
 }
 fn keyReleased(name: []const u8) !bool {
     const k = try keyCode(name);
@@ -646,7 +728,7 @@ fn keyReleased(name: []const u8) !bool {
 }
 fn keyRepeat(name: []const u8) !bool {
     const k = try keyCode(name);
-    return cur_repeat[k];
+    return cur_repeat[k] and keyFree(k);
 }
 
 fn mouse() struct { f32, f32 } {
@@ -661,7 +743,7 @@ fn mouseDown(b: ?rl.MouseButton) bool {
 }
 fn mousePressed(b: ?rl.MouseButton) bool {
     const i = mouseIndex(b);
-    return cur.mouse[i] and !prev.mouse[i];
+    return cur.mouse[i] and !prev.mouse[i] and mouse_consumed[i] != tick_index;
 }
 fn mouseReleased(b: ?rl.MouseButton) bool {
     const i = mouseIndex(b);
@@ -684,6 +766,16 @@ fn padDown(name: []const u8, p: ?i32) !bool {
         return false;
     }
     return cur.pad[try padIndex(p)][b];
+}
+/// Raw gamepad button edge (went down this tick), honoring consume().
+fn padPressed(name: []const u8, p: ?i32) !bool {
+    const b = padButtonFromName(name) orelse return bind.fail("unknown pad button '{s}'", .{name});
+    if (p == null) {
+        for (0..max_pads) |i| if (cur.pad[i][b] and !prev.pad[i][b] and pad_consumed[i][b] != tick_index) return true;
+        return false;
+    }
+    const i = try padIndex(p);
+    return cur.pad[i][b] and !prev.pad[i][b] and pad_consumed[i][b] != tick_index;
 }
 fn padAxis(name: []const u8, p: ?i32) !f32 {
     const a = axisFromName(name) orelse return bind.fail("unknown axis '{s}'", .{name});
@@ -780,6 +872,8 @@ pub fn shutdown() void {
     text_buf.clearAndFree(engine.gpa);
     rec_frames.clearAndFree(engine.gpa);
     rec_values.clearAndFree(engine.gpa);
+    rec_raw.clearAndFree(engine.gpa);
+    replay_raw.clearAndFree(engine.gpa);
     rec_names.clearAndFree(engine.gpa);
     rec_hashes.clearAndFree(engine.gpa);
     replay_hashes.clearAndFree(engine.gpa);
@@ -810,6 +904,27 @@ test "parse sources" {
     try std.testing.expectEqual(@as(?Source, null), parseSource("key:nope"));
     var buf: [64]u8 = undefined;
     try std.testing.expectEqualStrings("pad2:a", sourceName(p, &buf));
+}
+
+test "consume hides the press from raw queries this tick" {
+    defer shutdown();
+    const gop = try actions.getOrPut(engine.gpa, "menu");
+    gop.value_ptr.* = .{ .name = "menu" };
+    try gop.value_ptr.sources.append(engine.gpa, parseSource("key:escape").?);
+    try gop.value_ptr.sources.append(engine.gpa, parseSource("pad:start").?);
+    const esc = parseSource("key:escape").?.code;
+    tick_index = 100;
+    prev = .{};
+    cur = .{};
+    cur.keys[esc] = true;
+    setActionState(gop.value_ptr, 1);
+    try std.testing.expect(try keyPressed("escape"));
+    try consume("menu");
+    try std.testing.expect(!(try pressed("menu", null)));
+    try std.testing.expect(!(try keyPressed("escape")));
+    // the next press is visible again
+    tick_index = 101;
+    try std.testing.expect(try keyPressed("escape"));
 }
 
 test "action edges and buffering" {

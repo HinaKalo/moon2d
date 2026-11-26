@@ -281,6 +281,9 @@ pub const Shader = struct {
         const sh = shaders.items[self.idx].sh;
         const location = rl.getShaderLocation(sh, name);
         if (location < 0) return;
+        // Draws are batched: flush what was drawn with the old uniform values first, so sprites
+        // drawn before and after this call can use different values (e.g. per-sprite hit flash).
+        rl.gl.rlDrawRenderBatchActive();
         if (rest.count == 0) bind.raise(l, "send: missing value for '{s}'", .{name});
         const first = rest.first;
         if (bind.testUser(l, Image, first)) |img| {
@@ -323,6 +326,9 @@ pub const Shader = struct {
         const sh = shaders.items[self.idx].sh;
         const location = rl.getShaderLocation(sh, name);
         if (location < 0) return;
+        // Draws are batched: flush what was drawn with the old uniform values first, so sprites
+        // drawn before and after this call can use different values (e.g. per-sprite hit flash).
+        rl.gl.rlDrawRenderBatchActive();
         var v: [4]i32 = .{ 0, 0, 0, 0 };
         const n: usize = @intCast(std.math.clamp(rest.count, 1, 4));
         for (0..n) |i| v[i] = @intCast(c.luaL_checkinteger(l, rest.first + @as(c_int, @intCast(i))));
@@ -469,6 +475,74 @@ var target_stack: [16]?u32 = undefined; // null = main canvas / screen
 var target_depth: usize = 0;
 var clip_active = false;
 var in_overlay = false;
+var clip_rect: [4]f32 = .{ 0, 0, 0, 0 };
+
+/// CPU mirror of the current 2D transform (rlgl keeps its own; this one lets deferred text know
+/// where it lands on the canvas). Columns (a, b) and (c, d), translation (tx, ty).
+const Affine = struct {
+    a: f32 = 1,
+    b: f32 = 0,
+    c: f32 = 0,
+    d: f32 = 1,
+    tx: f32 = 0,
+    ty: f32 = 0,
+
+    fn apply(m: Affine, x: f32, y: f32) [2]f32 {
+        return .{ m.a * x + m.c * y + m.tx, m.b * x + m.d * y + m.ty };
+    }
+    fn scaleFactor(m: Affine) f32 {
+        return @sqrt(@abs(m.a * m.d - m.b * m.c));
+    }
+    fn angle(m: Affine) f32 {
+        return std.math.atan2(m.b, m.a);
+    }
+    fn translate(m: *Affine, x: f32, y: f32) void {
+        m.tx += m.a * x + m.c * y;
+        m.ty += m.b * x + m.d * y;
+    }
+    fn scale(m: *Affine, sx: f32, sy: f32) void {
+        m.a *= sx;
+        m.b *= sx;
+        m.c *= sy;
+        m.d *= sy;
+    }
+    fn rotate(m: *Affine, r: f32) void {
+        const cs = @cos(r);
+        const sn = @sin(r);
+        const a = m.a * cs + m.c * sn;
+        const b = m.b * cs + m.d * sn;
+        const cc = -m.a * sn + m.c * cs;
+        const d = -m.b * sn + m.d * cs;
+        m.a = a;
+        m.b = b;
+        m.c = cc;
+        m.d = d;
+    }
+};
+var xf: Affine = .{};
+var xf_stack: [64]Affine = undefined;
+
+/// Text queued by print() while conf.hires_text is on; drawn after the canvas at window resolution.
+const DeferredText = struct {
+    rf: *font.FontObj,
+    lines: []const [:0]const u8,
+    /// canvas pixels (the current transform already applied)
+    x: f32,
+    y: f32,
+    /// window pixels
+    size: f32,
+    lh: f32,
+    box: f32,
+    ow: f32,
+    al: Align,
+    r: f32,
+    col: Color,
+    outline: ?Color,
+    /// canvas pixels
+    clip: ?[4]f32,
+};
+var deferred: std.ArrayList(DeferredText) = .empty;
+var defer_arena_state: ?std.heap.ArenaAllocator = null;
 var frame_time: f32 = 0;
 
 // main canvas & presentation
@@ -617,7 +691,7 @@ pub const lua_docs = .{
     .triangle = .{ "mode: 'fill'|'line', x1: number, y1: number, x2: number, y2: number, x3: number, y3: number", "", "Triangle (any winding)." },
     .point = .{ "x: number, y: number", "", "Single pixel." },
     .gradient = .{ "x: number, y: number, w: number, h: number, top: color, bottom: color, horizontal?: boolean", "", "Rectangle with a two-color gradient." },
-    .print = .{ "text: any, x: number, y: number, opts?: {font?: moon.Font, size?: number, color?: color, align?: 'left'|'center'|'right', width?: number, r?: number}", "number", "Draw text. With `width` the text wraps; align is relative to x..x+width (or to x without width). Returns the height drawn." },
+    .print = .{ "text: any, x: number, y: number, opts?: {font?: moon.Font, size?: number, color?: color, align?: 'left'|'center'|'right', width?: number, r?: number, outline?: color, outline_size?: number}", "number", "Draw text. With `width` the text wraps; align is relative to x..x+width (or to x without width). `outline` draws an outline `outline_size` px thick (default 1, or half a canvas pixel with conf.hires_text). Glyphs are baked at the exact size drawn. Returns the height drawn." },
     .text_size = .{ "text: string, font?: moon.Font, size?: number", "number, number", "Width and height of text." },
     .wrap = .{ "text: string, width: number, font?: moon.Font, size?: number", "string[]", "Wrapped lines of text." },
     .width = .{ "", "integer", "Virtual (game) width." },
@@ -625,7 +699,7 @@ pub const lua_docs = .{
     .dimensions = .{ "", "integer, integer", "Virtual width and height." },
     .set_post = .{ "...: moon.Shader", "", "Post-processing chain applied when the frame is presented (no arguments clears it)." },
     .set_clear_color = .{ "c: color, letterbox?: color", "", "Color the main canvas is cleared to each frame, and the letterbox bars color." },
-    .screenshot = .{ "path: string", "boolean", "Save the current frame (virtual resolution) as PNG into the save directory." },
+    .screenshot = .{ "path: string", "boolean", "Save the current frame as PNG into the save directory: the virtual-resolution canvas, or the canvas scaled to the window (text included) with conf.hires_text." },
     .to_virtual = .{ "sx: number, sy: number", "number, number", "Convert window coordinates to virtual coordinates." },
     .view = .{ "", "number, number, number, number", "Where the game canvas sits in the window: x, y, scale_x, scale_y (for overlays drawn in window space)." },
 };
@@ -918,6 +992,8 @@ fn bindTarget(slot: ?u32) void {
         if (main_rt) |rt| rl.beginTextureMode(rt);
     }
     matrix_depth = 0;
+    xf = .{};
+    syncTextScale();
 }
 
 /// Re-bind whatever target is current (after creating a canvas mid-frame).
@@ -957,32 +1033,42 @@ fn clip(x: ?f32, y: ?f32, w: ?f32, h: ?f32) void {
     if (x == null) return;
     rl.beginScissorMode(@intFromFloat(@floor(x.?)), @intFromFloat(@floor(y orelse 0)), @intFromFloat(@ceil(w orelse 0)), @intFromFloat(@ceil(h orelse 0)));
     clip_active = true;
+    clip_rect = .{ @floor(x.?), @floor(y orelse 0), @ceil(w orelse 0), @ceil(h orelse 0) };
 }
 
 // ---------------------------------------------------------------- transform
 fn push() void {
     if (!engine.canDraw()) return;
     rl.gl.rlPushMatrix();
+    if (matrix_depth >= 0 and matrix_depth < xf_stack.len) xf_stack[@intCast(matrix_depth)] = xf;
     matrix_depth += 1;
 }
 fn pop() void {
     if (!engine.canDraw() or matrix_depth <= 0) return;
     rl.gl.rlPopMatrix();
     matrix_depth -= 1;
+    if (matrix_depth < xf_stack.len) xf = xf_stack[@intCast(matrix_depth)];
 }
 fn translate(x: f32, y: f32) void {
-    if (engine.canDraw()) rl.gl.rlTranslatef(x, y, 0);
+    if (!engine.canDraw()) return;
+    rl.gl.rlTranslatef(x, y, 0);
+    xf.translate(x, y);
 }
 fn rotate(r: f32) void {
-    if (engine.canDraw()) rl.gl.rlRotatef(std.math.radiansToDegrees(r), 0, 0, 1);
+    if (!engine.canDraw()) return;
+    rl.gl.rlRotatef(std.math.radiansToDegrees(r), 0, 0, 1);
+    xf.rotate(r);
 }
 fn scale(sx: f32, sy: ?f32) void {
-    if (engine.canDraw()) rl.gl.rlScalef(sx, sy orelse sx, 1);
+    if (!engine.canDraw()) return;
+    rl.gl.rlScalef(sx, sy orelse sx, 1);
+    xf.scale(sx, sy orelse sx);
 }
 fn origin() void {
     if (!engine.canDraw()) return;
     while (matrix_depth > 0) : (matrix_depth -= 1) rl.gl.rlPopMatrix();
     rl.gl.rlLoadIdentity();
+    xf = .{};
 }
 
 // ---------------------------------------------------------------- shapes
@@ -1139,7 +1225,111 @@ const PrintOpts = struct {
     @"align": Align = .left,
     width: ?f32 = null,
     r: f32 = 0,
+    outline: ?Color = null,
+    outline_size: ?f32 = null,
 };
+
+const outline_dirs = [_][2]f32{ .{ -1, 0 }, .{ 1, 0 }, .{ 0, -1 }, .{ 0, 1 }, .{ -1, -1 }, .{ 1, -1 }, .{ -1, 1 }, .{ 1, 1 } };
+
+fn toZ(alloc: std.mem.Allocator, lines: []const []const u8) ![]const [:0]const u8 {
+    const out = try alloc.alloc([:0]const u8, lines.len);
+    for (lines, 0..) |ln, i| out[i] = try util.dupeZ(alloc, ln);
+    return out;
+}
+
+/// Draw wrapped lines with glyphs baked at exactly `size` px, aligned inside `box`, with an optional
+/// outline `ow` px thick.
+fn drawLines(rf: *font.FontObj, lines: []const [:0]const u8, x: f32, y: f32, size: f32, lh: f32, al: Align, box: f32, col: Color, outline: ?Color, ow: f32) void {
+    const spacing = font.spacingFor(rf, size);
+    for (lines, 0..) |z, i| {
+        const f = rf.fontFor(z, size);
+        var lx = x;
+        if (al != .left) {
+            const w = rl.measureTextEx(f, z, size, spacing).x;
+            lx = switch (al) {
+                .center => x + (box - w) / 2,
+                .right => x + box - w,
+                .left => x,
+            };
+        }
+        const px = @round(lx);
+        const py = @round(y + lh * @as(f32, @floatFromInt(i)));
+        if (outline) |oc| {
+            const o = @max(1, @round(ow));
+            for (outline_dirs) |d| rl.drawTextEx(f, z, .{ .x = px + d[0] * o, .y = py + d[1] * o }, size, spacing, oc);
+        }
+        rl.drawTextEx(f, z, .{ .x = px, .y = py }, size, spacing, col);
+    }
+}
+
+fn deferText() bool {
+    return engine.conf.hires_text and main_rt != null and target_depth == 0 and !in_overlay;
+}
+
+/// Text measured from Lua matches what will be drawn: at window resolution while it is deferred.
+fn syncTextScale() void {
+    font.measure_scale = if (engine.conf.hires_text and main_rt != null and target_depth == 0 and !in_overlay and view_sx > 0) view_sx else 1;
+}
+
+fn deferArena() std.mem.Allocator {
+    if (defer_arena_state == null) defer_arena_state = std.heap.ArenaAllocator.init(engine.gpa);
+    return defer_arena_state.?.allocator();
+}
+
+fn deferPrint(rf: *font.FontObj, lines: []const []const u8, x: f32, y: f32, size: f32, lh: f32, opts: PrintOpts, col: Color) !void {
+    const k = view_sx * xf.scaleFactor();
+    const pos = xf.apply(x, y);
+    try deferred.append(engine.gpa, .{
+        .rf = rf,
+        .lines = try toZ(deferArena(), lines),
+        .x = pos[0],
+        .y = pos[1],
+        .size = size * k,
+        .lh = lh * k,
+        .box = (opts.width orelse 0) * k,
+        .ow = (opts.outline_size orelse 0.5) * k,
+        .al = opts.@"align",
+        .r = xf.angle() + opts.r,
+        .col = col,
+        .outline = opts.outline,
+        .clip = if (clip_active) clip_rect else null,
+    });
+}
+
+/// Draw the queued text with the canvas placed at (ox, oy) in the current target.
+fn flushDeferredText(ox: f32, oy: f32) void {
+    if (deferred.items.len == 0) return;
+    const saved = font.measure_scale;
+    font.measure_scale = 1;
+    defer font.measure_scale = saved;
+    var clip_on = false;
+    for (deferred.items) |e| {
+        if (e.clip) |cr| {
+            rl.beginScissorMode(@intFromFloat(@floor(ox + cr[0] * view_sx)), @intFromFloat(@floor(oy + cr[1] * view_sy)), @intFromFloat(@ceil(cr[2] * view_sx)), @intFromFloat(@ceil(cr[3] * view_sy)));
+            clip_on = true;
+        } else if (clip_on) {
+            rl.endScissorMode();
+            clip_on = false;
+        }
+        const wx = ox + e.x * view_sx;
+        const wy = oy + e.y * view_sy;
+        if (@abs(e.r) > 0.0001) {
+            rl.gl.rlPushMatrix();
+            rl.gl.rlTranslatef(wx, wy, 0);
+            rl.gl.rlRotatef(std.math.radiansToDegrees(e.r), 0, 0, 1);
+            drawLines(e.rf, e.lines, 0, 0, e.size, e.lh, e.al, e.box, e.col, e.outline, e.ow);
+            rl.gl.rlPopMatrix();
+        } else {
+            drawLines(e.rf, e.lines, wx, wy, e.size, e.lh, e.al, e.box, e.col, e.outline, e.ow);
+        }
+    }
+    if (clip_on) rl.endScissorMode();
+}
+
+fn clearDeferredText() void {
+    deferred.clearRetainingCapacity();
+    if (defer_arena_state) |*a| _ = a.reset(.retain_capacity);
+}
 
 fn print(l: *c.State, text_any: bind.Any, x: f32, y: f32, opts_in: ?PrintOpts) !f32 {
     const opts = opts_in orelse PrintOpts{};
@@ -1158,10 +1348,11 @@ fn print(l: *c.State, text_any: bind.Any, x: f32, y: f32, opts_in: ?PrintOpts) !
     const lines = try font.wrap(arena, fo, text, size, opts.width orelse 0);
     defer c.lua_pop(l, 1);
     if (!engine.canDraw()) return lh * @as(f32, @floatFromInt(lines.len));
+    if (deferText()) {
+        try deferPrint(rf, lines, x, y, size, lh, opts, col);
+        return lh * @as(f32, @floatFromInt(lines.len));
+    }
 
-    rf.ensure(text);
-    const rfont = rf.raylibFont();
-    const spacing = font.spacingFor(rf, size);
     if (opts.r != 0) {
         rl.gl.rlPushMatrix();
         rl.gl.rlTranslatef(x, y, 0);
@@ -1169,20 +1360,7 @@ fn print(l: *c.State, text_any: bind.Any, x: f32, y: f32, opts_in: ?PrintOpts) !
     }
     const bx: f32 = if (opts.r != 0) 0 else x;
     const by: f32 = if (opts.r != 0) 0 else y;
-    for (lines, 0..) |ln, i| {
-        const z = try util.dupeZ(arena, ln);
-        var lx = bx;
-        if (opts.@"align" != .left) {
-            const w = rl.measureTextEx(rfont, z, size, spacing).x;
-            const box = opts.width orelse 0;
-            lx = switch (opts.@"align") {
-                .center => bx + (box - w) / 2,
-                .right => bx + box - w,
-                .left => bx,
-            };
-        }
-        rl.drawTextEx(rfont, z, .{ .x = @round(lx), .y = @round(by + lh * @as(f32, @floatFromInt(i))) }, size, spacing, col);
-    }
+    drawLines(rf, try toZ(arena, lines), bx, by, size, lh, opts.@"align", opts.width orelse 0, col, opts.outline, opts.outline_size orelse 1);
     if (opts.r != 0) rl.gl.rlPopMatrix();
     return lh * @as(f32, @floatFromInt(lines.len));
 }
@@ -1342,14 +1520,17 @@ fn resetState() void {
     target_depth = 0;
     matrix_depth = 0;
     clip_active = false;
+    xf = .{};
 }
 
 pub fn beginFrame() void {
     resetState();
+    clearDeferredText();
     if (!engine.canDraw()) return;
     computeView();
     ensureMainCanvas();
     in_overlay = false;
+    syncTextScale();
     if (main_rt) |rt| rl.beginTextureMode(rt);
     rl.clearBackground(clear_color);
 }
@@ -1368,6 +1549,7 @@ pub fn endFrame() void {
     rl.clearBackground(letterbox_color);
     const rt = main_rt orelse {
         in_overlay = true;
+        syncTextScale();
         takeScreenshotIfRequested(null);
         return;
     };
@@ -1384,18 +1566,50 @@ pub fn endFrame() void {
             rl.beginTextureMode(dst);
             rl.clearBackground(rl.Color.blank);
             bindShaderForPost(post_chain.items[i], vw, vh);
-            rl.drawTexturePro(src_tex, .{ .x = 0, .y = 0, .width = vw, .height = -vh }, .{ .x = 0, .y = 0, .width = vw, .height = vh }, .{ .x = 0, .y = 0 }, 0, rl.Color.white);
+            blitCanvas(src_tex, vw, vh, 0, 0, vw, vh);
             rl.endShaderMode();
             rl.endTextureMode();
             src_tex = dst.texture;
         }
-        bindShaderForPost(post_chain.items[n - 1], vw, vh);
     }
-    rl.drawTexturePro(src_tex, .{ .x = 0, .y = 0, .width = vw, .height = -vh }, .{ .x = view_x, .y = view_y, .width = vw * view_sx, .height = vh * view_sy }, .{ .x = 0, .y = 0 }, 0, rl.Color.white);
-    if (n > 0) rl.endShaderMode();
+    const last: ?u32 = if (n > 0) post_chain.items[n - 1] else null;
+    if (engine.conf.hires_text and screenshot_request != null) {
+        // the screenshot must include the window-resolution text: compose the frame offscreen
+        const sw: i32 = @intFromFloat(@round(vw * view_sx));
+        const sh: i32 = @intFromFloat(@round(vh * view_sy));
+        if (rl.loadRenderTexture(sw, sh)) |shot| {
+            rl.beginTextureMode(shot);
+            rl.clearBackground(rl.Color.blank);
+            presentCanvas(src_tex, last, vw, vh, 0, 0);
+            flushDeferredText(0, 0);
+            rl.endTextureMode();
+            takeScreenshotIfRequested(shot.texture);
+            rl.unloadRenderTexture(shot);
+        } else |_| {}
+    }
+    presentCanvas(src_tex, last, vw, vh, view_x, view_y);
+    flushDeferredText(view_x, view_y);
     in_overlay = true;
-    takeScreenshotIfRequested(rt);
+    takeScreenshotIfRequested(rt.texture);
     resetState();
+    syncTextScale();
+}
+
+fn presentCanvas(src: rl.Texture2D, last: ?u32, vw: f32, vh: f32, ox: f32, oy: f32) void {
+    if (last) |idx| bindShaderForPost(idx, vw, vh);
+    blitCanvas(src, vw, vh, ox, oy, vw * view_sx, vh * view_sy);
+    if (last != null) rl.endShaderMode();
+}
+
+/// Copy the canvas (or a post pass) without blending. The canvas alpha channel is only blending
+/// bookkeeping: wherever something translucent was drawn it drops below 1, and blending it again here
+/// would darken those areas against the clear color (a 55% black banner came out almost black).
+fn blitCanvas(src: rl.Texture2D, vw: f32, vh: f32, dx: f32, dy: f32, dw: f32, dh: f32) void {
+    rl.gl.rlDrawRenderBatchActive();
+    rl.gl.rlDisableColorBlend();
+    rl.drawTexturePro(src, .{ .x = 0, .y = 0, .width = vw, .height = -vh }, .{ .x = dx, .y = dy, .width = dw, .height = dh }, .{ .x = 0, .y = 0 }, 0, rl.Color.white);
+    rl.gl.rlDrawRenderBatchActive();
+    rl.gl.rlEnableColorBlend();
 }
 
 fn bindShaderForPost(idx: u32, vw: f32, vh: f32) void {
@@ -1411,20 +1625,23 @@ fn bindShaderForPost(idx: u32, vw: f32, vh: f32) void {
     rl.beginShaderMode(e.sh);
 }
 
-fn takeScreenshotIfRequested(rt: ?rl.RenderTexture2D) void {
+fn takeScreenshotIfRequested(src: ?rl.Texture2D) void {
     const p = screenshot_request orelse return;
     defer {
         engine.gpa.free(p);
         screenshot_request = null;
     }
-    if (rt) |r| {
-        var img = rl.loadImageFromTexture(r.texture) catch return;
+    // frames are opaque: drop the canvas alpha (see blitCanvas)
+    if (src) |t| {
+        var img = rl.loadImageFromTexture(t) catch return;
         defer rl.unloadImage(img);
         rl.imageFlipVertical(&img);
+        rl.imageFormat(&img, .uncompressed_r8g8b8);
         _ = exportPng(img, p, screenshot_to_save_dir);
     } else {
-        const img = rl.loadImageFromScreen() catch return;
+        var img = rl.loadImageFromScreen() catch return;
         defer rl.unloadImage(img);
+        rl.imageFormat(&img, .uncompressed_r8g8b8);
         _ = exportPng(img, p, screenshot_to_save_dir);
     }
 }
@@ -1438,6 +1655,8 @@ pub fn endOverlay() void {
     rl.endShaderMode();
     rl.endBlendMode();
     in_overlay = false;
+    xf = .{};
+    syncTextScale();
 }
 
 pub fn shutdown() void {
@@ -1447,6 +1666,9 @@ pub fn shutdown() void {
     }
     main_rt = null;
     post_rt = .{ null, null };
+    deferred.clearAndFree(engine.gpa);
+    if (defer_arena_state) |*a| a.deinit();
+    defer_arena_state = null;
     for (texs.items) |*t| if (t.alive) t.release();
     for (shaders.items) |*s| if (s.refs > 0 and engine.canDraw() and s.sh.id != 0) rl.unloadShader(s.sh);
     texs.clearAndFree(engine.gpa);

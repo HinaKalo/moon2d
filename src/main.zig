@@ -10,6 +10,7 @@
 //!   --test dir              run Lua tests in dir headless (exit code 1 on failure)
 //!   --pack game_dir out.exe fuse a game directory into a standalone executable
 //!   --gen-types out_dir     write moon.d.lua (LuaLS annotations) and API.md
+//!   --mount dir             mount another directory over the game (mods, shared assets); repeatable
 const std = @import("std");
 const engine = @import("core/engine.zig");
 const log = @import("core/log.zig");
@@ -40,6 +41,7 @@ pub fn main(init: std.process.Init) u8 {
     var opts: engine.RunOptions = .{};
     var game_path: ?[]const u8 = null;
     var extra: std.ArrayList([]const u8) = .empty;
+    var mounts: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i < argv.len) : (i += 1) {
         const a: []const u8 = argv[i];
@@ -73,6 +75,9 @@ pub fn main(init: std.process.Init) u8 {
             opts.replay = next(argv, &i, a) orelse return 1;
         } else if (std.mem.eql(u8, a, "--test")) {
             opts.test_dir = next(argv, &i, a) orelse return 1;
+        } else if (std.mem.eql(u8, a, "--mount")) {
+            const dir = next(argv, &i, a) orelse return 1;
+            mounts.append(engine.arena, dir) catch return 1;
         } else if (std.mem.eql(u8, a, "--pack")) {
             const dir = next(argv, &i, a) orelse return 1;
             const out = next(argv, &i, a) orelse return 1;
@@ -88,7 +93,7 @@ pub fn main(init: std.process.Init) u8 {
             log.info("moon2d {s}", .{engine.version});
             return 0;
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
-            log.info("usage: moon2d [game_dir|game.pak] [--headless] [--frames N] [--screenshot out.png] [--record f] [--replay f] [--test dir] [--pack dir out.exe] [--gen-types dir] [-- args]", .{});
+            log.info("usage: moon2d [game_dir|game.pak] [--headless] [--frames N] [--screenshot out.png] [--record f] [--replay f] [--test dir] [--mount dir] [--pack dir out.exe] [--gen-types dir] [-- args]", .{});
             return 0;
         } else if (a.len > 0 and a[0] == '-') {
             log.err("unknown option {s}", .{a});
@@ -129,6 +134,12 @@ pub fn main(init: std.process.Init) u8 {
         }
     }
     opts.game_path = game_path.?;
+    for (mounts.items) |dir| {
+        engine.vfs.mountDir(dir) catch |e| {
+            log.err("cannot mount '{s}': {s}", .{ dir, @errorName(e) });
+            return 1;
+        };
+    }
     engine.run_opts = opts;
     if (!engine.vfs.exists("main.lua")) {
         log.err("no main.lua in '{s}'", .{opts.game_path});

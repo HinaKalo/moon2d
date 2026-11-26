@@ -172,6 +172,7 @@ function moon.update(dt)
   if S.toast_t > 0 then S.toast_t = S.toast_t - dt end
   if S.paused then return end
   if input.pressed("menu") and S.runner.done then
+    input.consume("menu")   -- so the menu does not read this same Esc as "back" and close at once
     S.paused = true
     moon.ui.focus(nil)
     return

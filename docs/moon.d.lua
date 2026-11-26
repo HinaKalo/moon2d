@@ -346,11 +346,11 @@ function moon.gfx.point(x, y) end
 ---@param horizontal? boolean
 function moon.gfx.gradient(x, y, w, h, top, bottom, horizontal) end
 
----Draw text. With `width` the text wraps; align is relative to x..x+width (or to x without width). Returns the height drawn.
+---Draw text. With `width` the text wraps; align is relative to x..x+width (or to x without width). `outline` draws an outline `outline_size` px thick (default 1, or half a canvas pixel with conf.hires_text). Glyphs are baked at the exact size drawn. Returns the height drawn.
 ---@param text any
 ---@param x number
 ---@param y number
----@param opts? {font?: moon.Font, size?: number, color?: color, align?: 'left'|'center'|'right', width?: number, r?: number}
+---@param opts? {font?: moon.Font, size?: number, color?: color, align?: 'left'|'center'|'right', width?: number, r?: number, outline?: color, outline_size?: number}
 ---@return number
 function moon.gfx.print(text, x, y, opts) end
 
@@ -390,7 +390,7 @@ function moon.gfx.set_post(...) end
 ---@param letterbox? color
 function moon.gfx.set_clear_color(c, letterbox) end
 
----Save the current frame (virtual resolution) as PNG into the save directory.
+---Save the current frame as PNG into the save directory: the virtual-resolution canvas, or the canvas scaled to the window (text included) with conf.hires_text.
 ---@param path string
 ---@return boolean
 function moon.gfx.screenshot(path) end
@@ -554,7 +554,7 @@ function Font:width(text, size) end
 ---@return integer
 function Font:size() end
 
----Bake all glyphs of `text` now (avoids a hitch on first draw).
+---Bake all glyphs of `text` now at the sizes in use (avoids the tiny cost on first draw).
 ---@param text string
 function Font:preload(text) end
 
@@ -566,7 +566,7 @@ function Font:set_line_height(factor) end
 ---@param px number
 function Font:set_spacing(px) end
 
----Texture filter of the glyph atlas.
+---Texture filter of the glyph atlases.
 ---@param filter 'nearest'|'linear'
 function Font:set_filter(filter) end
 
@@ -617,9 +617,13 @@ function moon.input.value(action) end
 ---@return integer
 function moon.input.held(action) end
 
----Mark the current (buffered) press as used so `pressed` returns false until the next press.
+---Mark the current (buffered) press as used: `pressed` returns false until the next press, and the action's keys/buttons no longer report this press to raw queries (key_pressed, mouse_pressed, pad_pressed) this tick.
 ---@param action string
 function moon.input.consume(action) end
+
+---Consume one raw source ('key:escape', 'pad:b', 'mouse:left') for this tick.
+---@param source string
+function moon.input.consume_raw(source) end
 
 ---value(pos) - value(neg), in -1..1.
 ---@param neg string
@@ -683,6 +687,12 @@ function moon.input.wheel() end
 ---@param pad? integer
 ---@return boolean
 function moon.input.pad_down(button, pad) end
+
+---Raw gamepad button went down this tick (honors consume).
+---@param button string
+---@param pad? integer
+---@return boolean
+function moon.input.pad_pressed(button, pad) end
 
 ---Raw gamepad axis value.
 ---@param axis 'leftx'|'lefty'|'rightx'|'righty'|'lt'|'rt'
@@ -1475,26 +1485,28 @@ function Lights:draw(ox, oy, zoom) end
 -- Lua runtime modules (sources exported to ./runtime for LuaLS)
 moon.bt = require("moon.bt")
 moon.ui = require("moon.ui")
-moon.ecs = require("moon.ecs")
 moon.bgm = require("moon.bgm")
 moon.vec = require("moon.vec")
 moon.fsm = require("moon.fsm")
-moon.test = require("moon.test")
-moon.data = require("moon.data")
-moon.grid = require("moon.grid")
-moon.anim = require("moon.anim")
+moon.ecs = require("moon.ecs")
 moon.post = require("moon.post")
-moon.save = require("moon.save")
-moon.undo = require("moon.undo")
+moon.anim = require("moon.anim")
 moon.util = require("moon.util")
-moon.class = require("moon.class")
-moon.debug = require("moon.debug")
-moon.event = require("moon.event")
+moon.data = require("moon.data")
+moon.undo = require("moon.undo")
+moon.test = require("moon.test")
+moon.feel = require("moon.feel")
+moon.save = require("moon.save")
+moon.grid = require("moon.grid")
 moon.scene = require("moon.scene")
 moon.story = require("moon.story")
+moon.event = require("moon.event")
 moon.timer = require("moon.timer")
 moon.tween = require("moon.tween")
+moon.debug = require("moon.debug")
+moon.class = require("moon.class")
 moon.locale = require("moon.locale")
+moon.action = require("moon.action")
 moon.camera = require("moon.camera")
 moon.inspect = require("moon.inspect")
 moon.cutscene = require("moon.cutscene")

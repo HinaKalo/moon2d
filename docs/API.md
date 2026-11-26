@@ -76,7 +76,7 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `triangle` | `mode: 'fill'\|'line', x1: number, y1: number, x2: number, y2: number, x3: number, y3: number` | `` | Triangle (any winding). |
 | `point` | `x: number, y: number` | `` | Single pixel. |
 | `gradient` | `x: number, y: number, w: number, h: number, top: color, bottom: color, horizontal?: boolean` | `` | Rectangle with a two-color gradient. |
-| `print` | `text: any, x: number, y: number, opts?: {font?: moon.Font, size?: number, color?: color, align?: 'left'\|'center'\|'right', width?: number, r?: number}` | `number` | Draw text. With `width` the text wraps; align is relative to x..x+width (or to x without width). Returns the height drawn. |
+| `print` | `text: any, x: number, y: number, opts?: {font?: moon.Font, size?: number, color?: color, align?: 'left'\|'center'\|'right', width?: number, r?: number, outline?: color, outline_size?: number}` | `number` | Draw text. With `width` the text wraps; align is relative to x..x+width (or to x without width). `outline` draws an outline `outline_size` px thick (default 1, or half a canvas pixel with conf.hires_text). Glyphs are baked at the exact size drawn. Returns the height drawn. |
 | `text_size` | `text: string, font?: moon.Font, size?: number` | `number, number` | Width and height of text. |
 | `wrap` | `text: string, width: number, font?: moon.Font, size?: number` | `string[]` | Wrapped lines of text. |
 | `width` | `` | `integer` | Virtual (game) width. |
@@ -84,7 +84,7 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `dimensions` | `` | `integer, integer` | Virtual width and height. |
 | `set_post` | `...: moon.Shader` | `` | Post-processing chain applied when the frame is presented (no arguments clears it). |
 | `set_clear_color` | `c: color, letterbox?: color` | `` | Color the main canvas is cleared to each frame, and the letterbox bars color. |
-| `screenshot` | `path: string` | `boolean` | Save the current frame (virtual resolution) as PNG into the save directory. |
+| `screenshot` | `path: string` | `boolean` | Save the current frame as PNG into the save directory: the virtual-resolution canvas, or the canvas scaled to the window (text included) with conf.hires_text. |
 | `to_virtual` | `sx: number, sy: number` | `number, number` | Convert window coordinates to virtual coordinates. |
 | `view` | `` | `number, number, number, number` | Where the game canvas sits in the window: x, y, scale_x, scale_y (for overlays drawn in window space). |
 
@@ -138,10 +138,10 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `:height` | `` | `number` | Line height in pixels at the font's base size. |
 | `:width` | `text: string, size?: number` | `number` | Width of `text` in pixels. |
 | `:size` | `` | `integer` | Base size the font was loaded at. |
-| `:preload` | `text: string` | `` | Bake all glyphs of `text` now (avoids a hitch on first draw). |
+| `:preload` | `text: string` | `` | Bake all glyphs of `text` now at the sizes in use (avoids the tiny cost on first draw). |
 | `:set_line_height` | `factor: number` | `` | Line height as a multiple of the font size (default 1.2). |
 | `:set_spacing` | `px: number` | `` | Extra spacing between glyphs. |
-| `:set_filter` | `filter: 'nearest'\|'linear'` | `` | Texture filter of the glyph atlas. |
+| `:set_filter` | `filter: 'nearest'\|'linear'` | `` | Texture filter of the glyph atlases. |
 
 ## moon.input
 
@@ -156,7 +156,8 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `released` | `action: string` | `boolean` | Action went up this tick. |
 | `value` | `action: string` | `number` | Analog value 0..1 (1 for digital sources). |
 | `held` | `action: string` | `integer` | Number of ticks the action has been held (0 when up). |
-| `consume` | `action: string` | `` | Mark the current (buffered) press as used so `pressed` returns false until the next press. |
+| `consume` | `action: string` | `` | Mark the current (buffered) press as used: `pressed` returns false until the next press, and the action's keys/buttons no longer report this press to raw queries (key_pressed, mouse_pressed, pad_pressed) this tick. |
+| `consume_raw` | `source: string` | `` | Consume one raw source ('key:escape', 'pad:b', 'mouse:left') for this tick. |
 | `axis` | `neg: string, pos: string` | `number` | value(pos) - value(neg), in -1..1. |
 | `vector` | `left: string, right: string, up: string, down: string` | `number, number` | 2D direction from four actions, length clamped to 1. |
 | `key_down` | `key: string` | `boolean` | Raw key held (not recorded in replays). |
@@ -169,6 +170,7 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `mouse_released` | `button?: 'left'\|'right'\|'middle'` | `boolean` | Mouse button went up this tick. |
 | `wheel` | `` | `number, number` | Wheel movement since the previous tick (x, y). |
 | `pad_down` | `button: string, pad?: integer` | `boolean` | Raw gamepad button (pad 1..4, default any). |
+| `pad_pressed` | `button: string, pad?: integer` | `boolean` | Raw gamepad button went down this tick (honors consume). |
 | `pad_axis` | `axis: 'leftx'\|'lefty'\|'rightx'\|'righty'\|'lt'\|'rt', pad?: integer` | `number` | Raw gamepad axis value. |
 | `pad_connected` | `pad?: integer` | `boolean` | Gamepad is connected (default pad 1). |
 | `pad_name` | `pad?: integer` | `string?` | Gamepad name. |
@@ -405,27 +407,29 @@ Loaded on first use as `moon.<name>`. Sources (usage notes at the top of each fi
 
 - `moon.bt`
 - `moon.ui`
-- `moon.ecs`
 - `moon.bgm`
 - `moon.vec`
 - `moon.fsm`
-- `moon.test`
-- `moon.data`
-- `moon.grid`
-- `moon.anim`
+- `moon.ecs`
 - `moon.post`
-- `moon.save`
-- `moon.undo`
-- `moon.util`
+- `moon.anim`
 - `moon.boot`
-- `moon.class`
-- `moon.debug`
-- `moon.event`
+- `moon.util`
+- `moon.data`
+- `moon.undo`
+- `moon.test`
+- `moon.feel`
+- `moon.save`
+- `moon.grid`
 - `moon.scene`
 - `moon.story`
+- `moon.event`
 - `moon.timer`
 - `moon.tween`
+- `moon.debug`
+- `moon.class`
 - `moon.locale`
+- `moon.action`
 - `moon.camera`
 - `moon.inspect`
 - `moon.cutscene`

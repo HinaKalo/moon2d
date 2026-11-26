@@ -42,6 +42,9 @@ pub fn build(b: *std.Build) !void {
     const raylib_dep = b.dependency("raylib_zig", .{ .target = target, .optimize = optimize });
     const raylib = raylib_dep.module("raylib");
     const raylib_artifact = raylib_dep.artifact("raylib");
+    // emcc links the web build without Zig's UBSan runtime: Debug-mode C sanitizer calls in raylib
+    // (e.g. ImageFormat, UpdateTextureRec) would be undefined symbols.
+    if (is_web) raylib_artifact.root_module.sanitize_c = .off;
 
     // ---------------------------------------------------------------- engine module
     const build_opts = b.addOptions();
@@ -147,6 +150,9 @@ fn buildWeb(
     });
     try settings.put("EXPORTED_RUNTIME_METHODS", "['ccall','FS','IDBFS']");
     try settings.put("STACK_SIZE", "1048576");
+    // Debug Zig code calls @returnAddress() (allocator bookkeeping), which emscripten only supports
+    // with the offset converter.
+    if (optimize == .debug) try settings.put("USE_OFFSET_CONVERTER", "1");
 
     const emcc_step = try emsdk.emccStep(b, &.{}, &.{ raylib_artifact, lua_lib, wasm }, .{
         .optimize = optimize,

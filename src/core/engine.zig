@@ -32,6 +32,10 @@ pub const Conf = struct {
     font: ?[]const u8 = null,
     /// default text size; the built-in font is a 10px bitmap font, so 10/20 look crisp
     font_size: i32 = 10,
+    /// Draw text printed onto the game canvas at the window's real resolution instead of the canvas
+    /// resolution: small text (CJK especially) stays sharp in low-resolution pixel-art games. Such
+    /// text is composited after the canvas (and its post effects), so it is always on top.
+    hires_text: bool = false,
     audio: bool = true,
     debug: bool = true,
     hot_reload: bool = true,

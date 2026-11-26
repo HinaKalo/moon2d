@@ -48,12 +48,13 @@ local function line_h()
   return math.floor(h + t.padding * 2 + 0.5)
 end
 
+-- Raw queries honor moon.input.consume(): a press the game already handled (e.g. the Esc that
+-- opened this menu) is not seen again by the UI in the same tick.
 local function any_pressed(keys, pads)
   for _, k in ipairs(keys) do if moon.input.key_pressed(k) or moon.input.key_repeat(k) then return true end end
-  for _, b in ipairs(pads) do if moon.input.pad_down(b) and not st.pad_prev[b] then return true end end
+  for _, b in ipairs(pads) do if moon.input.pad_pressed(b) then return true end end
   return false
 end
-st.pad_prev = {}
 
 ---Start a UI frame (reads input once per tick so a click is never handled twice).
 function M.begin()
@@ -73,7 +74,6 @@ function M.begin()
     nav.right = not editing and any_pressed({ "right" }, { "dpright" })
     nav.confirm = any_pressed({ "enter", "kp_enter" }, { "a" }) or (not editing and moon.input.key_pressed("space"))
     nav.back = any_pressed({ "escape" }, { "b" })
-    for _, b in ipairs({ "dpup", "dpdown", "dpleft", "dpright", "a", "b" }) do st.pad_prev[b] = moon.input.pad_down(b) end
   else
     nav.up, nav.down, nav.left, nav.right, nav.confirm, nav.back = false, false, false, false, false, false
   end

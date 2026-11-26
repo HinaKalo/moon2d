@@ -25,6 +25,8 @@ return {
   identity = "my-game",           -- save folder name
   font = "fonts/pixel.ttf",       -- default font (optional; CJK fonts work)
   font_size = 10,
+  hires_text = false,             -- draw text at window resolution (sharp CJK in low-res games;
+                                  -- such text is composited above the canvas)
   debug = true,                   -- debug overlay (F1 stats, ` console, F3 shapes)
   seed = nil,                     -- fixed random seed (nil = random each run)
 }
@@ -80,6 +82,9 @@ moon.input.down("left"); moon.input.pressed("jump", 6); moon.input.consume("jump
 local x, y = moon.input.vector("left", "right", "up", "down")
 local mx, my = moon.input.mouse()                -- in virtual coordinates
 ```
+
+`consume(action)` also hides that press from raw queries (`key_pressed`, `pad_pressed`, `moon.ui`) for
+the rest of the tick, so the key that opens a menu is not read again as the menu's "back".
 
 Recording: `moon2d mygame --record run.rec`, replay with `--replay run.rec` (exit code 2 if the state
 diverges from the recording when `moon.hash` is defined).
