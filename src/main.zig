@@ -8,6 +8,8 @@
 //!   moon2d locale <game> export|import [csv]  translations as one CSV file
 //!   moon2d test <game>                        the game's tests/*.lua and tests/replays/*.rec
 //!   moon2d serve <game> [--port 7777]         the game's server: WebSocket peers, rooms, HTTP
+//!   moon2d admin <url> <command> [--token T]  a running server's admin routes (stats, users, ban...)
+//!   moon2d manifest <dir> [--version v]       manifest.json (sha256 of every file) for updates
 //!         [--bots N [--bot-frames F]]         ... plus N headless bot clients; exits when they do
 //!   --net-sim 120ms,20ms,2%                   simulate latency, jitter and loss on every connection
 //!   --realtime                                headless runs keep wall-clock pace (network bots)
@@ -30,6 +32,8 @@ const vfs_mod = @import("core/vfs.zig");
 const docs = @import("tools/docs.zig");
 const scaffold = @import("tools/scaffold.zig");
 const assets_cli = @import("tools/assets_cli.zig");
+const admin_cli = @import("tools/admin_cli.zig");
+const update_mod = @import("modules/update.zig");
 const web = @import("core/web.zig");
 const build_options = @import("build_options");
 
@@ -78,9 +82,20 @@ pub fn main(init: std.process.Init) u8 {
         log.err("usage: moon2d assets search <words...> | moon2d assets add <id...> [--game dir]", .{});
         return 1;
     }
+    if (argv.len >= 2 and std.mem.eql(u8, argv[1], "admin")) {
+        return admin_cli.run(@ptrCast(argv[2..]));
+    }
+    if (argv.len >= 2 and std.mem.eql(u8, argv[1], "manifest")) {
+        if (argv.len < 3) {
+            log.err("usage: moon2d manifest <dir> [--version v]", .{});
+            return 1;
+        }
+        const version: []const u8 = if (argv.len >= 5 and std.mem.eql(u8, argv[3], "--version")) argv[4] else "0";
+        return update_mod.writeManifest(argv[2], version);
+    }
     if (argv.len >= 2 and std.mem.eql(u8, argv[1], "gen")) {
         if (argv.len < 4) {
-            log.err("usage: moon2d gen <scene|entity|system|ui|data|level> <name> [--game dir]", .{});
+            log.err("usage: moon2d gen <scene|entity|system|ui|data|level|room|route> <name> [--game dir]", .{});
             return 1;
         }
         const game_dir: []const u8 = if (argv.len >= 6 and std.mem.eql(u8, argv[4], "--game")) argv[5] else ".";
@@ -145,6 +160,8 @@ pub fn main(init: std.process.Init) u8 {
             opts.test_dir = next(argv, &i, a) orelse return 1;
         } else if (std.mem.eql(u8, a, "--realtime")) {
             opts.realtime = true;
+        } else if (std.mem.eql(u8, a, "--install-dir")) {
+            opts.install_dir = next(argv, &i, a) orelse return 1;
         } else if (std.mem.eql(u8, a, "--net-sim")) {
             const v = next(argv, &i, a) orelse return 1;
             var vals: [3]f64 = .{ 0, 0, 0 };

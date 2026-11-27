@@ -119,9 +119,34 @@ function M.start(port)
   require("moon.app").load()
   local path = "server/main.lua"
   if moon.fs.exists(path) then custom = assert(loadfile(path))() or {} end
-  moon.net.listen(port or conf().port or 7777)
+  math.randomseed(math.floor((moon.net.now() % 1) * 1e9) + (os.time and os.time() or 0)) -- tokens, codes
+  local ok, err = moon.net.listen(port or conf().port or 7777)
+  if ok == false then error("server: cannot listen on port " .. tostring(port or conf().port or 7777) .. ": " .. tostring(err), 0) end
+  -- HTTP routes and services (accounts, saves, leaderboards, ...) unless conf server.backend = false
+  local backend
+  if conf().backend ~= false and moon.db.available() then
+    backend = require("moon.backend").start({
+      counts = function()
+        local rooms, peers = 0, 0
+        for _ in pairs(M.rooms) do rooms = rooms + 1 end
+        for _ in pairs(M.peers) do peers = peers + 1 end
+        return rooms, peers
+      end,
+      room_list = function()
+        local out = {}
+        for id, r in pairs(M.rooms) do
+          out[#out + 1] = { id = id, kind = r.kind, players = r.count, max = r.max, private = r.private or false, started = r.started or false }
+        end
+        table.sort(out, function(a, b) return a.id < b.id end)
+        return out
+      end,
+    })
+  end
+  M.backend = backend
   netplay.fallback = function(ev)
-    if ev.type == "room" then
+    if ev.type == "http" then
+      if backend then backend.handle(ev) else moon.net.respond(ev.conn, 404, "no backend") end
+    elseif ev.type == "room" then
       local r = M.rooms[ev.from]
       local d = ev.data or {}
       if r and d.t == "count" then r.count, r.started = d.count, d.started end

@@ -104,6 +104,8 @@ pub const RunOptions = struct {
     /// --net-sim latency,jitter,loss: every connection's incoming events are delayed by latency
     /// +- jitter milliseconds; loss (percent) drops unreliable messages
     net_sim: ?[3]f64 = null,
+    /// moon.update installs here instead of next to the executable (tests, portable layouts)
+    install_dir: ?[]const u8 = null,
     port: u16 = 7777,
     args: []const []const u8 = &.{},
 };

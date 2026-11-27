@@ -49,6 +49,16 @@ pub fn build(b: *std.Build) !void {
     }
     const lua_lib = b.addLibrary(.{ .name = "lua", .root_module = lua_mod, .linkage = .static });
 
+    // ---------------------------------------------------------------- SQLite (moon.db; not on the web)
+    const sqlite_dep = b.dependency("sqlite", .{});
+    const sqlite_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    sqlite_mod.addCSourceFiles(.{
+        .root = sqlite_dep.path("."),
+        .files = &.{"sqlite3.c"},
+        .flags = &.{ "-std=c99", "-fno-sanitize=undefined", "-DSQLITE_THREADSAFE=1", "-DSQLITE_DQS=0", "-DSQLITE_OMIT_LOAD_EXTENSION=1", "-DSQLITE_DEFAULT_FOREIGN_KEYS=1", "-DSQLITE_OMIT_DEPRECATED=1" },
+    });
+    const sqlite_lib = b.addLibrary(.{ .name = "sqlite3", .root_module = sqlite_mod, .linkage = .static });
+
     // ---------------------------------------------------------------- raylib
     const raylib_dep = b.dependency("raylib_zig", .{ .target = target, .optimize = optimize });
     const raylib = raylib_dep.module("raylib");
@@ -74,6 +84,7 @@ pub fn build(b: *std.Build) !void {
     engine_mod.addIncludePath(lua_dep.path("src"));
     engine_mod.linkLibrary(lua_lib);
     engine_mod.linkLibrary(raylib_artifact);
+    if (!is_web) engine_mod.linkLibrary(sqlite_lib);
 
     if (is_web) {
         try buildWeb(b, engine_mod, raylib_dep, raylib_artifact, lua_lib, optimize, game_dir);
@@ -104,6 +115,7 @@ pub fn build(b: *std.Build) !void {
         server_mod.addImport("build_options", server_opts.createModule());
         server_mod.addIncludePath(lua_dep.path("src"));
         server_mod.linkLibrary(lua_lib);
+        server_mod.linkLibrary(sqlite_lib);
         const server_exe = b.addExecutable(.{ .name = "moon2d-server", .root_module = server_mod });
         const install_server = b.addInstallArtifact(server_exe, .{});
         b.step("server", "Build moon2d-server (no raylib; for hosting `serve` on any OS)").dependOn(&install_server.step);
@@ -132,6 +144,7 @@ pub fn build(b: *std.Build) !void {
     test_mod.addImport("build_options", build_opts.createModule());
     test_mod.addIncludePath(lua_dep.path("src"));
     test_mod.linkLibrary(lua_lib);
+    test_mod.linkLibrary(sqlite_lib);
     test_mod.linkLibrary(raylib_artifact);
     const unit_tests = b.addTest(.{ .root_module = test_mod });
     const run_unit = b.addRunArtifact(unit_tests);
@@ -162,6 +175,14 @@ pub fn build(b: *std.Build) !void {
     const rollback_test = b.addRunArtifact(exe);
     rollback_test.addArgs(&.{ "serve", "tests/net_rollback", "--port", "7792", "--bots", "2", "--bot-frames", "2400", "--net-sim", "30,15,0" });
     test_step.dependOn(&rollback_test.step);
+    // backend services over real HTTP: a bot walks through moon.online (accounts, saves with a
+    // conflict, leaderboards, achievements, config, telemetry, custom routes, offline queue, update)
+    const online_manifest = b.addRunArtifact(exe);
+    online_manifest.addArgs(&.{ "manifest", "tests/online_game/updates", "--version", "2" });
+    const online_test = b.addRunArtifact(exe);
+    online_test.addArgs(&.{ "serve", "tests/online_game", "--port", "7793", "--bots", "1", "--bot-frames", "3000", "--install-dir", ".moon-test-save/update-test", "--save-dir", ".moon-test-save/online-server" });
+    online_test.step.dependOn(&online_manifest.step);
+    test_step.dependOn(&online_test.step);
     // moon2d check / moon2d test on the rpg template (its tests/ and tests/replays/)
     const check_rpg = b.addRunArtifact(exe);
     check_rpg.addArgs(&.{ "check", "src/templates/rpg" });
@@ -194,8 +215,16 @@ pub fn build(b: *std.Build) !void {
     const game_name = std.fs.path.basename(game_dir);
     const out_dir = b.fmt("zig-out/release/{s}", .{game_name});
     const rel_win = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "pack", b.fmt("-Dgame={s}", .{game_dir}), "-Dgui=true", "-Doptimize=ReleaseFast", b.fmt("-Dpack-name={s}.exe", .{game_name}), "-p", out_dir });
-    const release_step = b.step("release", "Build -Dgame=<dir> for shipping: zig-out/release/<game>/{bin,web}");
-    release_step.dependOn(&rel_win.step);
+    const release_step = b.step("release", "Build -Dgame=<dir> for shipping: zig-out/release/<game>/{bin,web,server}");
+    // bin/manifest.json: what moon.online's updater compares against (host bin/ under /updates/)
+    const release_version = b.option([]const u8, "release-version", "Version written to the update manifest (default 1)") orelse "1";
+    const rel_manifest = b.addRunArtifact(exe);
+    rel_manifest.addArgs(&.{ "manifest", b.fmt("{s}/bin", .{out_dir}), "--version", release_version });
+    rel_manifest.step.dependOn(&rel_win.step);
+    release_step.dependOn(&rel_manifest.step);
+    // server/: moon2d-server for this machine (cross-compile with zig build server -Dtarget=...)
+    const rel_server = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "server", "-Doptimize=ReleaseSafe", "-p", b.fmt("{s}/server", .{out_dir}) });
+    release_step.dependOn(&rel_server.step);
     if (b.option(bool, "release-web", "Include the web bundle in `release` (default true)") orelse true) {
         const rel_web = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "web", "-Dtarget=wasm32-emscripten", b.fmt("-Dgame={s}", .{game_dir}), "-Doptimize=ReleaseSmall", "-p", out_dir });
         rel_web.step.dependOn(&rel_win.step);

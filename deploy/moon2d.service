@@ -1,0 +1,19 @@
+# systemd unit for a moon2d game server on a Linux host (no container).
+#   sudo cp deploy/moon2d.service /etc/systemd/system/mygame.service   (edit the paths)
+#   sudo systemctl enable --now mygame
+# Logs: journalctl -u mygame -f
+
+[Unit]
+Description=moon2d game server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=moon2d
+WorkingDirectory=/srv/mygame
+ExecStart=/srv/mygame/moon2d-server serve /srv/mygame/game --port 7777 --save-dir /srv/mygame/data
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

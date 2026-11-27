@@ -223,6 +223,24 @@ const skeletons = [_]Skeleton{
     \\}
     \\
     },
+    .{ .kind = "route", .dir = "server/routes", .text =
+    \\-- Routes "{{name}}" (moon2d serve): HTTP endpoints next to the built-in services (docs/BACKEND.md).
+    \\-- req: method, path, params, query, headers, body, json, user; res: json/text/error/status/header.
+    \\local backend = require("moon.backend")
+    \\
+    \\return {
+    \\  ["GET /api/{{name}}"] = function(req, res)
+    \\    return { ok = true, query = req.query }
+    \\  end,
+    \\
+    \\  ["POST /api/{{name}}"] = { auth = true, handler = function(req, res)
+    \\    if not req.json then return res:error(400, "JSON body required") end
+    \\    -- backend.db is the server database (tables: server/migrations/*.sql)
+    \\    return { you = req.user.id, got = req.json }
+    \\  end },
+    \\}
+    \\
+    },
     .{ .kind = "level", .dir = "levels", .text =
     \\-- Level "{{name}}": scene field level = "{{name}}".
     \\return {
@@ -246,7 +264,7 @@ pub fn gen(kind: []const u8, name: []const u8, game_dir: []const u8) u8 {
     const sk = for (skeletons) |s| {
         if (std.mem.eql(u8, s.kind, kind)) break s;
     } else {
-        log.err("unknown kind '{s}' (scene, entity, system, ui, data, level, room)", .{kind});
+        log.err("unknown kind '{s}' (scene, entity, system, ui, data, level, room, route)", .{kind});
         return 1;
     };
     for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') {

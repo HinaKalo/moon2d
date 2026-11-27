@@ -125,7 +125,7 @@ end
 
 -- Runtime modules that advance automatically every tick, in this order, once they are loaded
 -- (whether through moon.<name> or require("moon.<name>")).
-local ticked = { "moon.app", "moon.feel", "moon.timer", "moon.tween", "moon.cutscene", "moon.scene" }
+local ticked = { "moon.app", "moon.feel", "moon.timer", "moon.tween", "moon.cutscene", "moon.scene", "moon.online" }
 local loaded = package.loaded
 
 function moon._tick(dt)

@@ -41,6 +41,9 @@ pub const lua_api = .{
     .room_id = roomId,
     .lobby_send = lobbySend,
     .now = now,
+    .http_serve = httpServe,
+    .respond = respond,
+    .static = staticMount,
 };
 
 pub const lua_docs = .{
@@ -59,6 +62,9 @@ pub const lua_docs = .{
     .room_id = .{ "", "integer", "This VM's room id (0 in the main VM)." },
     .lobby_send = .{ "value: any", "boolean", "Room to main VM: a 'room' event with `from` = this room's id." },
     .now = .{ "", "number", "Monotonic time in seconds (for round-trip measurements)." },
+    .http_serve = .{ "on: boolean", "", "Server: hand plain HTTP requests on the listening port to this VM as 'http' events (moon.server does this for server/routes)." },
+    .respond = .{ "request: integer, status: integer, body?: string, headers?: table<string, string>", "boolean", "Answer an 'http' event (its conn is the request id)." },
+    .static = .{ "prefix: string, dir: string", "", "Server: serve files under a URL prefix from a directory on disk, natively (e.g. '/play/' -> the web build). index.html for directories." },
 };
 
 /// Threads exist on desktop and servers only (the web build is single-threaded).
@@ -72,7 +78,7 @@ fn spawnThread(config: std.Thread.SpawnConfig, comptime f: anytype, args: anytyp
 
 // ---------------------------------------------------------------- inboxes
 
-const Kind = enum { open, message, close, room };
+const Kind = enum { open, message, close, room, http };
 
 const Event = struct {
     kind: Kind,
@@ -404,14 +410,17 @@ fn peerThread(stream: std.Io.net.Stream) void {
     var write_buf: [16 * 1024]u8 = undefined;
     var sw = stream.writer(io, &write_buf);
     var server = std.http.Server.init(&sr.interface, &sw.interface);
-    var req = server.receiveHead() catch return;
-    const key = switch (req.upgradeRequested()) {
-        .websocket => |k| k orelse return,
-        else => {
-            http_handler(&req);
-            return;
-        },
+    var remote_buf: [64]u8 = undefined;
+    const remote = std.fmt.bufPrint(&remote_buf, "{f}", .{stream.socket.address}) catch "";
+    // plain HTTP requests (keep-alive) until the client upgrades to a WebSocket or leaves
+    var req = while (true) {
+        var r = server.receiveHead() catch return;
+        switch (r.upgradeRequested()) {
+            .websocket => |k| if (k != null) break r else return,
+            else => if (!handleHttp(&r, remote)) return,
+        }
     };
+    const key = req.upgradeRequested().websocket.?;
     var ws = req.respondWebSocket(.{ .key = key }) catch return;
     ws.flush() catch return;
     const cn = newConn(.ws_peer, 0) catch return;
@@ -453,11 +462,222 @@ fn peerThread(stream: std.Io.net.Stream) void {
 /// Largest message a peer may send (bigger ones end the connection: server stability).
 pub var max_message: usize = 1024 * 1024;
 
-/// Plain HTTP requests on the game port (N5 routes them to Lua); until then a short answer.
-pub var http_handler: *const fn (*std.http.Server.Request) void = defaultHttp;
+// ---------------------------------------------------------------- HTTP on the game port
 
-fn defaultHttp(req: *std.http.Server.Request) void {
-    req.respond("moon2d server\n", .{ .status = .ok, .extra_headers = &.{.{ .name = "content-type", .value = "text/plain" }} }) catch {};
+/// Largest request body accepted (bigger ones get 413).
+pub var max_body: usize = 8 * 1024 * 1024;
+var http_to_lua = std.atomic.Value(bool).init(false);
+
+const Pending = struct {
+    done: std.atomic.Value(bool) = .init(false),
+    status: u16 = 500,
+    body: []u8 = &.{},
+    /// "name\nvalue\n..."
+    headers: []u8 = &.{},
+};
+var pending_mutex: std.Io.Mutex = .init;
+var pending: std.AutoHashMapUnmanaged(u32, *Pending) = .empty;
+var next_request: u32 = 1;
+
+const StaticMount = struct { prefix: []u8, dir: []u8 };
+var static_mutex: std.Io.Mutex = .init;
+var statics: std.ArrayList(StaticMount) = .empty;
+
+const Header = std.http.Header;
+
+/// One request: static files natively, everything else through the main VM's Lua (moon.server)
+/// when it serves HTTP. Returns whether the connection may stay open for another request.
+fn handleHttp(req: *std.http.Server.Request, remote: []const u8) bool {
+    const a = engine.gpa;
+    const keep = req.head.keep_alive;
+    // copy what we need before the body reader invalidates the head
+    var blob: std.ArrayList(u8) = .empty;
+    defer blob.deinit(a);
+    const method = @tagName(req.head.method);
+    blob.appendSlice(a, method) catch return false;
+    blob.append(a, 0) catch return false;
+    blob.appendSlice(a, req.head.target) catch return false;
+    blob.append(a, 0) catch return false;
+    blob.appendSlice(a, remote) catch return false;
+    blob.append(a, 0) catch return false;
+    var hit = req.iterateHeaders();
+    while (hit.next()) |h| {
+        for (h.name) |ch| blob.append(a, std.ascii.toLower(ch)) catch return false;
+        blob.append(a, 1) catch return false;
+        blob.appendSlice(a, h.value) catch return false;
+        blob.append(a, 2) catch return false;
+    }
+    blob.append(a, 0) catch return false;
+
+    if (req.head.method == .GET or req.head.method == .HEAD) {
+        if (serveStatic(req, req.head.target)) |ok| return ok and keep;
+    }
+    if (!http_to_lua.load(.acquire)) {
+        req.respond("moon2d server\n", .{ .status = .ok, .keep_alive = keep, .extra_headers = &.{.{ .name = "content-type", .value = "text/plain" }} }) catch return false;
+        return keep;
+    }
+    // body
+    var body_buf: [8192]u8 = undefined;
+    const r = req.readerExpectContinue(&body_buf) catch return false;
+    const body = r.allocRemaining(a, .limited(max_body)) catch |e| {
+        if (e == error.StreamTooLong) req.respond("request body too large\n", .{ .status = .payload_too_large, .keep_alive = false }) catch {};
+        return false;
+    };
+    defer a.free(body);
+    blob.appendSlice(a, body) catch return false;
+
+    // hand it to Lua and wait for the answer
+    const io = engine.io;
+    const pd = a.create(Pending) catch return false;
+    pd.* = .{};
+    pending_mutex.lockUncancelable(io);
+    const id = next_request;
+    next_request +%= 1;
+    if (next_request == 0) next_request = 1;
+    pending.put(a, id, pd) catch {
+        pending_mutex.unlock(io);
+        a.destroy(pd);
+        return false;
+    };
+    pending_mutex.unlock(io);
+    defer {
+        pending_mutex.lockUncancelable(io);
+        _ = pending.remove(id);
+        pending_mutex.unlock(io);
+        a.free(pd.body);
+        a.free(pd.headers);
+        a.destroy(pd);
+    }
+    push(0, .{ .kind = .http, .conn = id, .data = blob.toOwnedSlice(a) catch return false });
+    const deadline = nowNs() + 30 * std.time.ns_per_s;
+    while (!pd.done.load(.acquire)) {
+        if (nowNs() > deadline) {
+            req.respond("timed out\n", .{ .status = .gateway_timeout, .keep_alive = false }) catch {};
+            return false;
+        }
+        io.sleep(.{ .nanoseconds = std.time.ns_per_ms }, .awake) catch {};
+    }
+    var headers: [32]Header = undefined;
+    var nh: usize = 0;
+    var it = std.mem.splitScalar(u8, pd.headers, '\n');
+    while (nh < headers.len) {
+        const name = it.next() orelse break;
+        const val = it.next() orelse break;
+        if (name.len == 0) break;
+        headers[nh] = .{ .name = name, .value = val };
+        nh += 1;
+    }
+    const status: std.http.Status = @enumFromInt(pd.status);
+    req.respond(pd.body, .{ .status = status, .keep_alive = keep, .extra_headers = headers[0..nh] }) catch return false;
+    return keep;
+}
+
+fn contentType(path: []const u8) []const u8 {
+    const ext = std.fs.path.extension(path);
+    const types = .{
+        .{ ".html", "text/html; charset=utf-8" }, .{ ".js", "text/javascript" },        .{ ".mjs", "text/javascript" },
+        .{ ".css", "text/css" },                  .{ ".json", "application/json" },     .{ ".wasm", "application/wasm" },
+        .{ ".png", "image/png" },                 .{ ".jpg", "image/jpeg" },            .{ ".svg", "image/svg+xml" },
+        .{ ".ico", "image/x-icon" },              .{ ".txt", "text/plain; charset=utf-8" }, .{ ".data", "application/octet-stream" },
+        .{ ".ogg", "audio/ogg" },                 .{ ".mp3", "audio/mpeg" },            .{ ".wav", "audio/wav" },
+        .{ ".zip", "application/zip" },           .{ ".exe", "application/octet-stream" },
+    };
+    inline for (types) |t| if (std.ascii.eqlIgnoreCase(ext, t[0])) return t[1];
+    return "application/octet-stream";
+}
+
+/// Static mounts, longest prefix first: null when no mounted file exists (the request goes on to
+/// the Lua routes), else whether the response went out.
+fn serveStatic(req: *std.http.Server.Request, target: []const u8) ?bool {
+    const io = engine.io;
+    const a = engine.gpa;
+    const path_part = target[0 .. std.mem.indexOfScalar(u8, target, '?') orelse target.len];
+    var candidates: [8][]u8 = undefined;
+    var n: usize = 0;
+    defer for (candidates[0..n]) |f| a.free(f);
+    {
+        static_mutex.lockUncancelable(io);
+        defer static_mutex.unlock(io);
+        for (statics.items) |m| {
+            if (n == candidates.len) break;
+            if (!std.mem.startsWith(u8, path_part, m.prefix)) continue;
+            var rel = path_part[m.prefix.len..];
+            // no way out of the directory
+            if (std.mem.indexOf(u8, rel, "..") != null or std.mem.indexOfScalar(u8, rel, '\\') != null or std.mem.indexOfScalar(u8, rel, 0) != null or std.mem.indexOfScalar(u8, rel, ':') != null) {
+                req.respond("bad path\n", .{ .status = .bad_request }) catch return false;
+                return true;
+            }
+            while (rel.len > 0 and rel[0] == '/') rel = rel[1..];
+            const want_index = rel.len == 0 or rel[rel.len - 1] == '/';
+            candidates[n] = (if (want_index)
+                std.fmt.allocPrint(a, "{s}/{s}index.html", .{ m.dir, rel })
+            else
+                std.fmt.allocPrint(a, "{s}/{s}", .{ m.dir, rel })) catch return false;
+            n += 1;
+        }
+    }
+    for (candidates[0..n]) |fp| {
+        const data = std.Io.Dir.cwd().readFileAlloc(io, fp, a, .limited(256 * 1024 * 1024)) catch continue;
+        defer a.free(data);
+        req.respond(data, .{ .extra_headers = &.{
+            .{ .name = "content-type", .value = contentType(fp) },
+            .{ .name = "cache-control", .value = "no-cache" },
+        } }) catch return false;
+        return true;
+    }
+    return null;
+}
+
+fn httpServe(on: bool) void {
+    http_to_lua.store(on, .release);
+}
+
+fn staticMount(prefix: []const u8, dir: []const u8) !void {
+    const io = engine.io;
+    const a = engine.gpa;
+    static_mutex.lockUncancelable(io);
+    defer static_mutex.unlock(io);
+    const p = if (std.mem.endsWith(u8, prefix, "/")) try a.dupe(u8, prefix) else try std.fmt.allocPrint(a, "{s}/", .{prefix});
+    errdefer a.free(p);
+    const d = try a.dupe(u8, std.mem.trimEnd(u8, dir, "/\\"));
+    try statics.append(a, .{ .prefix = p, .dir = d });
+    // longest prefix first, so "/play/" wins over "/"
+    std.mem.sort(StaticMount, statics.items, {}, struct {
+        fn lt(_: void, x: StaticMount, y: StaticMount) bool {
+            return x.prefix.len > y.prefix.len;
+        }
+    }.lt);
+    log.info("net: serving {s} from {s}", .{ p, d });
+}
+
+fn respond(l: *c.State, id: i64, status: i64, body: ?[]const u8, headers: ?bind.Table) !bool {
+    const io = engine.io;
+    const a = engine.gpa;
+    pending_mutex.lockUncancelable(io);
+    const pd = pending.get(@intCast(id));
+    pending_mutex.unlock(io);
+    const p = pd orelse return false;
+    if (p.done.load(.acquire)) return false;
+    var hb: std.ArrayList(u8) = .empty;
+    errdefer hb.deinit(a);
+    if (headers) |h| {
+        c.lua_pushnil(l);
+        while (c.lua_next(l, h.idx) != 0) {
+            defer c.lua_pop(l, 1);
+            const k = bind.toStr(l, -2) orelse continue;
+            const v = bind.toStr(l, -1) orelse continue;
+            if (std.mem.indexOfAny(u8, k, "\r\n:") != null or std.mem.indexOfAny(u8, v, "\r\n") != null) continue;
+            try hb.appendSlice(a, k);
+            try hb.append(a, '\n');
+            try hb.appendSlice(a, v);
+            try hb.append(a, '\n');
+        }
+    }
+    p.headers = try hb.toOwnedSlice(a);
+    p.body = try a.dupe(u8, body orelse "");
+    p.status = @intCast(std.math.clamp(status, 100, 599));
+    p.done.store(true, .release);
+    return true;
 }
 
 // ---------------------------------------------------------------- web (browser WebSocket)
@@ -647,12 +867,52 @@ fn poll(l: *c.State) !bind.Pushed {
         } else if (ev.kind == .close) {
             bind.setStr(l, -1, "reason", ev.data);
             if (getConn(ev.conn)) |cn| cn.finished = true;
+        } else if (ev.kind == .http) {
+            pushRequest(l, ev.data);
+            c.lua_setfield(l, -2, "data");
         }
         n += 1;
         c.lua_rawseti(l, list, n);
     }
     reap();
     return .{ .n = 1 };
+}
+
+/// method\0target\0remote\0(name\1value\2)*\0body -> { method, path, query, remote, headers, body }
+fn pushRequest(l: *c.State, data: []const u8) void {
+    var rest = data;
+    const method = cut(&rest, 0);
+    const target = cut(&rest, 0);
+    const remote = cut(&rest, 0);
+    const hdrs = cut(&rest, 0);
+    c.lua_createtable(l, 0, 6);
+    bind.setStr(l, -1, "method", method);
+    const q = std.mem.indexOfScalar(u8, target, '?');
+    bind.setStr(l, -1, "path", if (q) |i| target[0..i] else target);
+    bind.setStr(l, -1, "query", if (q) |i| target[i + 1 ..] else "");
+    bind.setStr(l, -1, "remote", remote);
+    c.lua_createtable(l, 0, 8);
+    var hs = hdrs;
+    while (hs.len > 0) {
+        const name = cut(&hs, 1);
+        const value = cut(&hs, 2);
+        bind.pushStr(l, name);
+        bind.pushStr(l, value);
+        c.lua_rawset(l, -3);
+    }
+    c.lua_setfield(l, -2, "headers");
+    bind.setStr(l, -1, "body", rest);
+}
+
+fn cut(rest: *[]const u8, sep: u8) []const u8 {
+    const i = std.mem.indexOfScalar(u8, rest.*, sep) orelse {
+        const all = rest.*;
+        rest.* = rest.*[rest.len..];
+        return all;
+    };
+    const head = rest.*[0..i];
+    rest.* = rest.*[i + 1 ..];
+    return head;
 }
 
 /// Free this VM's connections that are closed on both ends of the program (the owner knows, and
@@ -764,6 +1024,17 @@ pub fn shutdown() void {
     rooms.deinit(engine.gpa);
     rooms = .empty;
     default_sim = .{};
+    for (statics.items) |m| {
+        engine.gpa.free(m.prefix);
+        engine.gpa.free(m.dir);
+    }
+    statics.deinit(engine.gpa);
+    statics = .empty;
+    pending_mutex.lockUncancelable(io);
+    pending.deinit(engine.gpa);
+    pending = .empty;
+    pending_mutex.unlock(io);
+    http_to_lua.store(false, .release);
 }
 
 fn sim(l: *c.State, id: bind.Index, opts: bind.Table) void {

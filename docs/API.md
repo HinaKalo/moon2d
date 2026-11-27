@@ -449,75 +449,120 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `room_id` | `` | `integer` | This VM's room id (0 in the main VM). |
 | `lobby_send` | `value: any` | `boolean` | Room to main VM: a 'room' event with `from` = this room's id. |
 | `now` | `` | `number` | Monotonic time in seconds (for round-trip measurements). |
+| `http_serve` | `on: boolean` | `` | Server: hand plain HTTP requests on the listening port to this VM as 'http' events (moon.server does this for server/routes). |
+| `respond` | `request: integer, status: integer, body?: string, headers?: table<string, string>` | `boolean` | Answer an 'http' event (its conn is the request id). |
+| `static` | `prefix: string, dir: string` | `` | Server: serve files under a URL prefix from a directory on disk, natively (e.g. '/play/' -> the web build). index.html for directories. |
+
+## moon.db
+
+| function | params | returns | description |
+|---|---|---|---|
+| `open` | `path: string` | `moon.Db` | Open (or create) an SQLite database. Relative paths are inside the save directory; ':memory:' is a private in-memory database. WAL mode, foreign keys on. |
+| `available` | `` | `boolean` | Whether this build has SQLite (desktop and server builds do, the web build does not). |
+
+### moon.Db
+
+| method | params | returns | description |
+|---|---|---|---|
+| `:exec` | `sql: string, params?: table` | `integer, integer` | Run a statement; returns rows changed and the last inserted rowid. Without params the text may hold several statements. |
+| `:query` | `sql: string, params?: table` | `table[]` | All result rows, each a table keyed by column name. |
+| `:one` | `sql: string, params?: table` | `table?` | The first result row, or nil. |
+| `:value` | `sql: string, params?: table` | `any` | The first column of the first row, or nil. |
+| `:transaction` | `fn: function` | `any` | Run fn inside BEGIN/COMMIT; an error rolls back and is raised again. Returns fn's first result. |
+| `:close` | `` | `` | Close the database (also happens when it is garbage collected). |
+
+## moon.crypto
+
+| function | params | returns | description |
+|---|---|---|---|
+| `hash_password` | `password: string` | `string` | argon2id hash in PHC format (salted; about 20 MB and a few ms per call: fine for logins, not per frame). |
+| `verify_password` | `hash: string, password: string` | `boolean` | Whether the password matches a hash from hash_password. |
+| `token` | `bytes?: integer` | `string` | Random hex string from the OS's secure generator (default 32 bytes = 64 hex chars). |
+| `sha256` | `data: string` | `string` | SHA-256 of a string, hex. |
+| `sha256_file` | `path: string` | `string?` | SHA-256 of a file on disk (absolute, or relative to the working directory), hex; nil if unreadable. |
+| `hmac_sha256` | `key: string, data: string` | `string` | HMAC-SHA-256, hex (signing tokens and payloads). |
+| `equal` | `a: string, b: string` | `boolean` | Constant-time string comparison (compare secrets and signatures with this). |
+
+## moon.updater
+
+| function | params | returns | description |
+|---|---|---|---|
+| `install_dir` | `` | `string?` | Directory of the running executable (nil on the web). |
+| `local_sha256` | `path: string` | `string?` | SHA-256 (hex) of a file in the install directory, nil if missing. |
+| `write` | `path: string, data: string, sha256: string` | `boolean, string?` | Install a file: written to path.part, verified, renamed into place (the running exe is moved to .old first). |
+| `restart` | `` | `boolean` | Start the executable again with the same arguments and quit this one (after an update). |
+| `cleanup` | `` | `integer` | Delete .old and .part leftovers of earlier updates; returns how many. |
 
 ## Runtime modules
 
 Loaded on first use as `moon.<name>`. Sources (usage notes at the top of each file) live in `src/runtime/moon/` and are exported to `docs/runtime/moon/` for editor completion.
 
-- `moon.bt`
 - `moon.ui`
-- `moon.app`
-- `moon.bgm`
-- `moon.vec`
-- `moon.ecs`
+- `moon.bt`
 - `moon.kit`
+- `moon.app`
 - `moon.hud`
+- `moon.vec`
+- `moon.bgm`
 - `moon.fsm`
+- `moon.ecs`
 - `moon.grid`
-- `moon.anim`
-- `moon.post`
-- `moon.boot`
-- `moon.prof`
-- `moon.save`
-- `moon.feel`
-- `moon.data`
-- `moon.test`
-- `moon.util`
 - `moon.undo`
-- `moon.world`
+- `moon.data`
+- `moon.util`
+- `moon.feel`
+- `moon.boot`
+- `moon.test`
+- `moon.anim`
+- `moon.save`
+- `moon.prof`
+- `moon.post`
+- `moon.class`
+- `moon.debug`
 - `moon.level`
 - `moon.event`
-- `moon.tween`
 - `moon.tools`
 - `moon.timer`
-- `moon.debug`
+- `moon.tween`
+- `moon.world`
 - `moon.story`
 - `moon.scene`
-- `moon.class`
 - `moon.prefs`
-- `moon.editor`
-- `moon.kit.ai`
-- `moon.server`
+- `moon.online`
 - `moon.action`
-- `moon.camera`
 - `moon.assets`
-- `moon.locale`
+- `moon.editor`
 - `moon.kit.td`
-- `moon.luadata`
-- `moon.netplay`
+- `moon.server`
+- `moon.locale`
+- `moon.camera`
+- `moon.kit.ai`
+- `moon.screens`
+- `moon.backend`
 - `moon.effects`
 - `moon.inspect`
-- `moon.screens`
+- `moon.netplay`
+- `moon.luadata`
 - `moon.kit.loot`
+- `moon.cutscene`
 - `moon.kit.shop`
 - `moon.kit.dice`
 - `moon.dialogue`
-- `moon.cutscene`
 - `moon.controls`
-- `moon.kit.waves`
-- `moon.kit.cards`
-- `moon.kit.turns`
 - `moon.kit.stats`
-- `moon.kit.status`
-- `moon.platformer`
-- `moon.kit.quests`
-- `moon.kit.ledger`
-- `moon.kit.wallet`
+- `moon.kit.cards`
+- `moon.kit.waves`
+- `moon.kit.turns`
 - `moon.kit.combat`
+- `moon.kit.ledger`
+- `moon.platformer`
+- `moon.kit.wallet`
+- `moon.kit.status`
+- `moon.kit.quests`
 - `moon.kit.tactics`
-- `moon.kit.progress`
 - `moon.kit.crafting`
+- `moon.kit.progress`
+- `moon.kit.abilities`
 - `moon.kit.equipment`
 - `moon.kit.inventory`
-- `moon.kit.abilities`
 - `moon.kit.checkpoint`

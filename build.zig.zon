@@ -17,6 +17,10 @@
             .url = "https://www.lua.org/ftp/lua-5.4.9.tar.gz",
             .hash = "N-V-__8AAEQ_FAAnte7Oq7KSLG9FZh_9mjvQimoekgYqkKSK",
         },
+        .sqlite = .{
+            .url = "https://www.sqlite.org/2025/sqlite-amalgamation-3510000.zip",
+            .hash = "N-V-__8AALNYqgDpBBECZ3Jn_VpVGjX4xX7uTSZg00tYjmy3",
+        },
     },
     .paths = .{
         "build.zig",

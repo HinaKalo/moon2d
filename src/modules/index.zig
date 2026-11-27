@@ -25,6 +25,9 @@ pub const all = .{
     @import("pack.zig"),
     @import("http.zig"),
     @import("net.zig"),
+    @import("db.zig"),
+    @import("crypto.zig"),
+    @import("update.zig"),
 };
 
 pub fn openAll(l: *c.State) void {

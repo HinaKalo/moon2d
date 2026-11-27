@@ -36,7 +36,7 @@ function M.unroute(conn) M.handlers[conn] = nil end
 function M.pump()
   local rest = {}
   for _, ev in ipairs(moon.net.poll()) do
-    local h = ev.conn and M.handlers[ev.conn]
+    local h = ev.conn and ev.type ~= "http" and M.handlers[ev.conn]
     if h then
       h:on_event(ev)
     elseif M.fallback then

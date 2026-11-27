@@ -1670,70 +1670,204 @@ function moon.net.lobby_send(value) end
 ---@return number
 function moon.net.now() end
 
+---Server: hand plain HTTP requests on the listening port to this VM as 'http' events (moon.server does this for server/routes).
+---@param on boolean
+function moon.net.http_serve(on) end
+
+---Answer an 'http' event (its conn is the request id).
+---@param request integer
+---@param status integer
+---@param body? string
+---@param headers? table<string, string>
+---@return boolean
+function moon.net.respond(request, status, body, headers) end
+
+---Server: serve files under a URL prefix from a directory on disk, natively (e.g. '/play/' -> the web build). index.html for directories.
+---@param prefix string
+---@param dir string
+function moon.net.static(prefix, dir) end
+
+---@class moon.db
+moon.db = {}
+
+---Open (or create) an SQLite database. Relative paths are inside the save directory; ':memory:' is a private in-memory database. WAL mode, foreign keys on.
+---@param path string
+---@return moon.Db
+function moon.db.open(path) end
+
+---Whether this build has SQLite (desktop and server builds do, the web build does not).
+---@return boolean
+function moon.db.available() end
+
+---@class moon.Db
+local Db = {}
+
+---Run a statement; returns rows changed and the last inserted rowid. Without params the text may hold several statements.
+---@param sql string
+---@param params? table
+---@return integer, integer
+function Db:exec(sql, params) end
+
+---All result rows, each a table keyed by column name.
+---@param sql string
+---@param params? table
+---@return table[]
+function Db:query(sql, params) end
+
+---The first result row, or nil.
+---@param sql string
+---@param params? table
+---@return table?
+function Db:one(sql, params) end
+
+---The first column of the first row, or nil.
+---@param sql string
+---@param params? table
+---@return any
+function Db:value(sql, params) end
+
+---Run fn inside BEGIN/COMMIT; an error rolls back and is raised again. Returns fn's first result.
+---@param fn function
+---@return any
+function Db:transaction(fn) end
+
+---Close the database (also happens when it is garbage collected).
+function Db:close() end
+
+---@class moon.crypto
+moon.crypto = {}
+
+---argon2id hash in PHC format (salted; about 20 MB and a few ms per call: fine for logins, not per frame).
+---@param password string
+---@return string
+function moon.crypto.hash_password(password) end
+
+---Whether the password matches a hash from hash_password.
+---@param hash string
+---@param password string
+---@return boolean
+function moon.crypto.verify_password(hash, password) end
+
+---Random hex string from the OS's secure generator (default 32 bytes = 64 hex chars).
+---@param bytes? integer
+---@return string
+function moon.crypto.token(bytes) end
+
+---SHA-256 of a string, hex.
+---@param data string
+---@return string
+function moon.crypto.sha256(data) end
+
+---SHA-256 of a file on disk (absolute, or relative to the working directory), hex; nil if unreadable.
+---@param path string
+---@return string?
+function moon.crypto.sha256_file(path) end
+
+---HMAC-SHA-256, hex (signing tokens and payloads).
+---@param key string
+---@param data string
+---@return string
+function moon.crypto.hmac_sha256(key, data) end
+
+---Constant-time string comparison (compare secrets and signatures with this).
+---@param a string
+---@param b string
+---@return boolean
+function moon.crypto.equal(a, b) end
+
+---@class moon.updater
+moon.updater = {}
+
+---Directory of the running executable (nil on the web).
+---@return string?
+function moon.updater.install_dir() end
+
+---SHA-256 (hex) of a file in the install directory, nil if missing.
+---@param path string
+---@return string?
+function moon.updater.local_sha256(path) end
+
+---Install a file: written to path.part, verified, renamed into place (the running exe is moved to .old first).
+---@param path string
+---@param data string
+---@param sha256 string
+---@return boolean, string?
+function moon.updater.write(path, data, sha256) end
+
+---Start the executable again with the same arguments and quit this one (after an update).
+---@return boolean
+function moon.updater.restart() end
+
+---Delete .old and .part leftovers of earlier updates; returns how many.
+---@return integer
+function moon.updater.cleanup() end
+
 -- Lua runtime modules (sources exported to ./runtime for LuaLS)
-moon.bt = require("moon.bt")
 moon.ui = require("moon.ui")
-moon.app = require("moon.app")
-moon.bgm = require("moon.bgm")
-moon.vec = require("moon.vec")
-moon.ecs = require("moon.ecs")
+moon.bt = require("moon.bt")
 moon.kit = require("moon.kit")
+moon.app = require("moon.app")
 moon.hud = require("moon.hud")
+moon.vec = require("moon.vec")
+moon.bgm = require("moon.bgm")
 moon.fsm = require("moon.fsm")
+moon.ecs = require("moon.ecs")
 moon.grid = require("moon.grid")
-moon.anim = require("moon.anim")
-moon.post = require("moon.post")
-moon.prof = require("moon.prof")
-moon.save = require("moon.save")
-moon.feel = require("moon.feel")
-moon.data = require("moon.data")
-moon.test = require("moon.test")
-moon.util = require("moon.util")
 moon.undo = require("moon.undo")
-moon.world = require("moon.world")
+moon.data = require("moon.data")
+moon.util = require("moon.util")
+moon.feel = require("moon.feel")
+moon.test = require("moon.test")
+moon.anim = require("moon.anim")
+moon.save = require("moon.save")
+moon.prof = require("moon.prof")
+moon.post = require("moon.post")
+moon.class = require("moon.class")
+moon.debug = require("moon.debug")
 moon.level = require("moon.level")
 moon.event = require("moon.event")
-moon.tween = require("moon.tween")
 moon.tools = require("moon.tools")
 moon.timer = require("moon.timer")
-moon.debug = require("moon.debug")
+moon.tween = require("moon.tween")
+moon.world = require("moon.world")
 moon.story = require("moon.story")
 moon.scene = require("moon.scene")
-moon.class = require("moon.class")
 moon.prefs = require("moon.prefs")
-moon.editor = require("moon.editor")
-moon.kit.ai = require("moon.kit.ai")
-moon.server = require("moon.server")
+moon.online = require("moon.online")
 moon.action = require("moon.action")
-moon.camera = require("moon.camera")
 moon.assets = require("moon.assets")
-moon.locale = require("moon.locale")
+moon.editor = require("moon.editor")
 moon.kit.td = require("moon.kit.td")
-moon.luadata = require("moon.luadata")
-moon.netplay = require("moon.netplay")
+moon.server = require("moon.server")
+moon.locale = require("moon.locale")
+moon.camera = require("moon.camera")
+moon.kit.ai = require("moon.kit.ai")
+moon.screens = require("moon.screens")
+moon.backend = require("moon.backend")
 moon.effects = require("moon.effects")
 moon.inspect = require("moon.inspect")
-moon.screens = require("moon.screens")
+moon.netplay = require("moon.netplay")
+moon.luadata = require("moon.luadata")
 moon.kit.loot = require("moon.kit.loot")
+moon.cutscene = require("moon.cutscene")
 moon.kit.shop = require("moon.kit.shop")
 moon.kit.dice = require("moon.kit.dice")
 moon.dialogue = require("moon.dialogue")
-moon.cutscene = require("moon.cutscene")
 moon.controls = require("moon.controls")
-moon.kit.waves = require("moon.kit.waves")
-moon.kit.cards = require("moon.kit.cards")
-moon.kit.turns = require("moon.kit.turns")
 moon.kit.stats = require("moon.kit.stats")
-moon.kit.status = require("moon.kit.status")
-moon.platformer = require("moon.platformer")
-moon.kit.quests = require("moon.kit.quests")
-moon.kit.ledger = require("moon.kit.ledger")
-moon.kit.wallet = require("moon.kit.wallet")
+moon.kit.cards = require("moon.kit.cards")
+moon.kit.waves = require("moon.kit.waves")
+moon.kit.turns = require("moon.kit.turns")
 moon.kit.combat = require("moon.kit.combat")
+moon.kit.ledger = require("moon.kit.ledger")
+moon.platformer = require("moon.platformer")
+moon.kit.wallet = require("moon.kit.wallet")
+moon.kit.status = require("moon.kit.status")
+moon.kit.quests = require("moon.kit.quests")
 moon.kit.tactics = require("moon.kit.tactics")
-moon.kit.progress = require("moon.kit.progress")
 moon.kit.crafting = require("moon.kit.crafting")
+moon.kit.progress = require("moon.kit.progress")
+moon.kit.abilities = require("moon.kit.abilities")
 moon.kit.equipment = require("moon.kit.equipment")
 moon.kit.inventory = require("moon.kit.inventory")
-moon.kit.abilities = require("moon.kit.abilities")
 moon.kit.checkpoint = require("moon.kit.checkpoint")

@@ -455,7 +455,12 @@ fn runBots() void {
     for (0..n) |i| {
         var name_buf: [16]u8 = undefined;
         const name = std.fmt.bufPrint(&name_buf, "bot{d}", .{i + 1}) catch "bot";
-        children[i] = std.process.spawn(io, .{ .argv = &.{ self_exe, opts.game_path, "--headless", "--realtime", "--frames", frames, "--save-dir", ".moon-test-save/bots", "--", port, name } }) catch |e| blk: {
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(a);
+        argv.appendSlice(a, &.{ self_exe, opts.game_path, "--headless", "--realtime", "--frames", frames, "--save-dir", ".moon-test-save/bots" }) catch {};
+        if (opts.install_dir) |d| argv.appendSlice(a, &.{ "--install-dir", d }) catch {};
+        argv.appendSlice(a, &.{ "--", port, name }) catch {};
+        children[i] = std.process.spawn(io, .{ .argv = argv.items }) catch |e| blk: {
             log.err("bot {d}: cannot start: {s}", .{ i + 1, @errorName(e) });
             failed += 1;
             break :blk null;

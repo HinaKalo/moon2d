@@ -6,3 +6,4 @@ docs/runtime/
 *.rec
 !**/tests/replays/*.rec
 .moon-test-save/
+tests/online_game/updates/manifest.json

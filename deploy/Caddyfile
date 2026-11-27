@@ -1,0 +1,8 @@
+# Caddy in front of `moon2d serve`: automatic HTTPS (Let's Encrypt), WebSockets pass through.
+# Replace the host name, point its DNS at the machine, then: caddy run --config deploy/Caddyfile
+# Clients connect to wss://game.example.com/ws and call https://game.example.com/api/...
+
+game.example.com {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:7777
+}
