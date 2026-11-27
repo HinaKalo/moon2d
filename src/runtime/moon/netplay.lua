@@ -448,12 +448,19 @@ function M.rollback(opts)
     world = opts.world, players = opts.players, me = opts.me, delay = opts.delay or 2,
     step = opts.step, send = opts.send, send_hash = opts.send_hash, dt = moon.sys.tick_dt(),
     tick = 0, inputs = {}, used = {}, snaps = {}, confirmed = -1, last = {}, window = 60,
-    rollbacks = 0, resim_ticks = 0, hashes = {},
+    rollbacks = 0, resim_ticks = 0, hashes = {}, stalls = 0,
+    -- never run more than this many ticks past the latest input from every other player: a
+    -- faster machine waits instead of predicting beyond what it could still roll back
+    max_ahead = opts.max_ahead or 10, remote_latest = {},
   }, Rollback)
   for p = 1, r.players do
     r.inputs[p] = {}
     r.last[p] = {}
   end
+  -- every client starts from the same empty world: the tick counter and ids are part of the
+  -- state (a session's world may have been ticking while it waited for the match)
+  r.world:clear()
+  r.world.tick, r.world.next_id = 0, 1
   if opts.setup then opts.setup(r.world, r.players, opts.seed) end
   -- the first `delay` ticks have known empty inputs
   for p = 1, r.players do
@@ -464,6 +471,8 @@ end
 
 function Rollback:local_input(input)
   local t = self.tick + self.delay
+  -- one input per tick, the first one: it may already be on its way to the others
+  if self.inputs[self.me][t] ~= nil then return end
   self.inputs[self.me][t] = input
   if self.send then self.send(t, input) end
 end
@@ -471,6 +480,7 @@ end
 function Rollback:remote_input(p, tick, input)
   if p == self.me then return end
   self.inputs[p][tick] = input
+  if tick > (self.remote_latest[p] or -1) then self.remote_latest[p] = tick end
   local used = self.used[tick] and self.used[tick][p]
   if tick < self.tick and used ~= nil and pack.encode(used) ~= pack.encode(input) then
     self:resimulate(tick)
@@ -537,6 +547,16 @@ end
 
 ---Advance one tick (after local_input).
 function Rollback:update()
+  -- how far ahead of the slowest other player's inputs this client would get
+  local frontier = math.huge
+  for p = 1, self.players do
+    if p ~= self.me then frontier = math.min(frontier, self.remote_latest[p] or (self.delay - 1)) end
+  end
+  if frontier ~= math.huge and self.tick - frontier > self.max_ahead then
+    self.stalls = self.stalls + 1
+    self:confirm()
+    return
+  end
   self:simulate_one()
   self:confirm()
 end

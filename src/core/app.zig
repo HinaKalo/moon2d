@@ -385,6 +385,8 @@ pub fn run() u8 {
     };
     if (state != .failed) state = .running;
 
+    var pacer: Pacer = .{};
+    if (engine.run_opts.serve or engine.run_opts.realtime) finerTimers();
     if (engine.run_opts.serve) {
         if (comptime !engine.is_web) {
             if (engine.run_opts.bots > 0 and state == .running) {
@@ -399,13 +401,12 @@ pub fn run() u8 {
                 exit_code = stop - 1;
                 break;
             }
-            const t0 = std.Io.Timestamp.now(engine.io, .awake).nanoseconds;
+            if (!pacer.due()) continue;
             frameStep();
             if (state == .failed) {
                 exit_code = 1;
                 break;
             }
-            paceTick(t0);
         }
         shutdown();
         return @max(exit_code, engine.exit_code_request);
@@ -420,15 +421,13 @@ pub fn run() u8 {
         // headless without a frame budget: run one tick (scripts, tests) and exit
         engine.run_opts.frames = 1;
     }
+    const paced = engine.headless and engine.run_opts.realtime;
     while (!engine.quit_requested) {
-        const t0 = std.Io.Timestamp.now(engine.io, .awake).nanoseconds;
+        if (paced and !pacer.due()) continue;
         frameStep();
-        if (engine.headless and engine.run_opts.realtime) {
-            if (state == .failed) {
-                exit_code = 1;
-                break;
-            }
-            paceTick(t0);
+        if (paced and state == .failed) {
+            exit_code = 1;
+            break;
         }
     }
     shutdown();
@@ -488,11 +487,36 @@ fn runBots() void {
     }
 }
 
-/// Sleep out the rest of one tick (servers, room threads, --realtime headless runs).
-fn paceTick(t0: i96) void {
-    const spent = std.Io.Timestamp.now(engine.io, .awake).nanoseconds - t0;
-    const budget: i96 = @intFromFloat(engine.tick_dt * std.time.ns_per_s);
-    if (spent < budget) engine.io.sleep(.{ .nanoseconds = budget - spent }, .awake) catch {};
+/// Real-time pacing for servers, room threads and --realtime runs: ticks are due on a fixed
+/// schedule; a late tick runs at once (catching up, at most a few behind) and an early loop sleeps
+/// until the next deadline. Averages exactly the tick rate even when the OS sleeps coarsely.
+const Pacer = struct {
+    next: i96 = 0,
+
+    fn due(p: *Pacer) bool {
+        const now_ns = std.Io.Timestamp.now(engine.io, .awake).nanoseconds;
+        const budget: i96 = @intFromFloat(engine.tick_dt * std.time.ns_per_s);
+        if (p.next == 0) p.next = now_ns;
+        if (now_ns >= p.next) {
+            p.next += budget;
+            // far behind (a stall): drop the backlog instead of spiraling
+            if (now_ns - p.next > budget * 5) p.next = now_ns + budget;
+            return true;
+        }
+        engine.io.sleep(.{ .nanoseconds = p.next - now_ns }, .awake) catch {};
+        return false;
+    }
+};
+
+/// Windows sleeps in ~15.6 ms steps unless asked for 1 ms timers (raylib does this for windows it
+/// opens; headless servers ask here).
+fn finerTimers() void {
+    if (comptime @import("builtin").os.tag == .windows) {
+        const winmm = struct {
+            extern "winmm" fn timeBeginPeriod(period: c_uint) callconv(.winapi) c_uint;
+        };
+        _ = winmm.timeBeginPeriod(1);
+    }
 }
 
 /// A server room: its own Lua VM on this thread (net.room_start), ticking at the game's rate
@@ -524,9 +548,9 @@ fn runRoom(room_id: u32, kind: []const u8, args: []const u8, stop: *std.atomic.V
         log.err("room {d} ({s}) failed to start", .{ room_id, kind });
         return;
     };
-    const budget: i96 = @intFromFloat(engine.tick_dt * std.time.ns_per_s);
+    var pacer: Pacer = .{};
     while (!stop.load(.acquire)) {
-        const t0 = std.Io.Timestamp.now(engine.io, .awake).nanoseconds;
+        if (!pacer.due()) continue;
         engine.tick += 1;
         engine.time += engine.tick_dt;
         _ = vm.callMoon(l, "_tick", &.{engine.tick_dt}) catch {
@@ -534,8 +558,6 @@ fn runRoom(room_id: u32, kind: []const u8, args: []const u8, stop: *std.atomic.V
             return;
         };
         if (engine.quit_requested) break;
-        const spent = std.Io.Timestamp.now(engine.io, .awake).nanoseconds - t0;
-        if (spent < budget) engine.io.sleep(.{ .nanoseconds = budget - spent }, .awake) catch {};
     }
 }
 

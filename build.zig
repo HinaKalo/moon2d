@@ -116,6 +116,8 @@ pub fn build(b: *std.Build) !void {
         server_mod.addIncludePath(lua_dep.path("src"));
         server_mod.linkLibrary(lua_lib);
         server_mod.linkLibrary(sqlite_lib);
+        // 1 ms timers on Windows (timeBeginPeriod); raylib links winmm in the normal build
+        if (target.result.os.tag == .windows) server_mod.linkSystemLibrary("winmm", .{});
         const server_exe = b.addExecutable(.{ .name = "moon2d-server", .root_module = server_mod });
         const install_server = b.addInstallArtifact(server_exe, .{});
         b.step("server", "Build moon2d-server (no raylib; for hosting `serve` on any OS)").dependOn(&install_server.step);

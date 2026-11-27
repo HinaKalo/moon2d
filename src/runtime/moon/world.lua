@@ -615,41 +615,59 @@ end
 
 -- ------------------------------------------------------------------ drawing
 
-local function draw_entity(e)
-  if e.draw then return e:draw() end
+-- Entity data is read with rawget here: a missing field on an entity goes through the prefab's
+-- __index function, which is too slow for thousands of entities every frame. Shapes leave their
+-- color set ("tinted"); the next entity that expects white resets it, so runs of shapes cost one
+-- color change each instead of two.
+local tinted = false
+
+local function untint(g)
+  if tinted then
+    g.set_color(0xffffffff)
+    tinted = false
+  end
+end
+
+local function draw_entity(e, custom)
   local g = moon.gfx
+  if custom then
+    untint(g)
+    return custom(e)
+  end
   local assets = moon.assets
-  local flip = e.flip and -1 or 1
-  local sx, sy = (e.scale or 1) * flip, e.scale or 1
-  if e.anim and assets then
+  local scale = rawget(e, "scale") or 1
+  local sx, sy = scale * (rawget(e, "flip") and -1 or 1), scale
+  local color = rawget(e, "color")
+  local angle = rawget(e, "angle") or 0
+  local anim = rawget(e, "anim")
+  if anim and assets then
     local cur, def = anim_def(e)
     if cur and def then
-      local frame = cur.frames[e.anim.index or 1]
+      local frame = cur.frames[anim.index or 1]
       local f = def.sheet.frames[frame]
       if f then
-        local ox, oy = (e.anim.ox or def.ox or (def.sheet.fw or f.w) / 2), (e.anim.oy or def.oy or def.sheet.fh or f.h)
-        if e.color then g.set_color(e.color) end
-        def.sheet:draw(frame, e.x, e.y, e.angle or 0, sx, sy, ox, oy)
-        if e.color then g.set_color("white") end
+        local ox, oy = (anim.ox or def.ox or (def.sheet.fw or f.w) / 2), (anim.oy or def.oy or def.sheet.fh or f.h)
+        if color then g.set_color(color) tinted = true else untint(g) end
+        def.sheet:draw(frame, e.x, e.y, angle, sx, sy, ox, oy)
         return
       end
     end
   end
-  local sp = e.sprite
+  local sp = rawget(e, "sprite")
   if sp and assets then
     local key = type(sp) == "table" and sp[1] or sp
     local img = assets.image(key)
     local w, h = img:size()
     local ox = type(sp) == "table" and sp.ox or w / 2
     local oy = type(sp) == "table" and sp.oy or h
-    if e.color then g.set_color(e.color) end
-    g.draw(img, e.x, e.y, e.angle or 0, sx, sy, ox, oy)
-    if e.color then g.set_color("white") end
+    if color then g.set_color(color) tinted = true else untint(g) end
+    g.draw(img, e.x, e.y, angle, sx, sy, ox, oy)
     return
   end
-  local shape = e.shape
+  local shape = rawget(e, "shape")
   if shape then
-    g.set_color(shape.color or e.color or 0xffffffff)
+    g.set_color(shape.color or color or 0xffffffff)
+    tinted = true
     local mode = shape.line and "line" or "fill"
     if shape.r then
       g.circle(mode, e.x, e.y - (shape.lift or shape.r), shape.r)
@@ -657,29 +675,78 @@ local function draw_entity(e)
       local w, h = shape.w or 16, shape.h or 16
       g.rect(mode, e.x - w / 2, e.y - h, w, h)
     end
-    g.set_color("white")
-  end
-end
-
-local function draw_less(w)
-  return function(a, b)
-    local la, lb = w.layer_index[a.layer or "world"] or 2, w.layer_index[b.layer or "world"] or 2
-    if la ~= lb then return la < lb end
-    local za, zb = a.z or 0, b.z or 0
-    if za ~= zb then return za < zb end
-    if w.ysort and la == (w.layer_index.world or 2) and a.y ~= b.y then return a.y < b.y end
-    return a.id < b.id
   end
 end
 
 ---Draw every entity with draw()/anim/sprite/shape, by layer, z, then y (ysort), then id.
 function World:draw()
-  local list = {}
-  for _, e in ipairs(self.entities) do
-    if not e._dead and not e.hidden and (e.draw or e.anim or e.sprite or e.shape) then list[#list + 1] = e end
+  -- Frame coherence: start from last frame's order (new entities appended) and insertion-sort it,
+  -- which is linear while little changes; a big reshuffle falls back to table.sort. Sort keys are
+  -- computed once per entity into parallel arrays.
+  local li = self.layer_index
+  local world_layer = li.world or 2
+  local ysort = self.ysort
+  local stamp = (self._draw_stamp or 0) + 1
+  self._draw_stamp = stamp
+  local list, fns, kl, kz, ky, kid = {}, {}, {}, {}, {}, {}
+  local n = 0
+  local function take(e)
+    if rawget(e, "_dead") or rawget(e, "hidden") or rawget(e, "_drawn") == stamp then return end
+    local mt = getmetatable(e)
+    local custom = mt and rawget(mt, "draw")
+    if custom or rawget(e, "anim") or rawget(e, "sprite") or rawget(e, "shape") then
+      rawset(e, "_drawn", stamp)
+      n = n + 1
+      list[n], fns[n] = e, custom or false
+      kl[n] = li[rawget(e, "layer") or "world"] or 2
+      kz[n] = rawget(e, "z") or 0
+      ky[n] = rawget(e, "y") or 0
+      kid[n] = rawget(e, "id") or 0
+    end
   end
-  table.sort(list, draw_less(self))
-  for i = 1, #list do draw_entity(list[i]) end
+  for _, e in ipairs(self._draw_prev or {}) do take(e) end
+  for _, e in ipairs(self.entities) do take(e) end
+
+  local function less(a, b)
+    local la, lb = kl[a], kl[b]
+    if la ~= lb then return la < lb end
+    local za, zb = kz[a], kz[b]
+    if za ~= zb then return za < zb end
+    if ysort and la == world_layer and ky[a] ~= ky[b] then return ky[a] < ky[b] end
+    return kid[a] < kid[b]
+  end
+  local order = {}
+  for i = 1, n do order[i] = i end
+  -- insertion sort with a budget of moves
+  local budget, moves, ok = n * 4 + 64, 0, true
+  for i = 2, n do
+    local v = order[i]
+    local j = i - 1
+    while j >= 1 and less(v, order[j]) do
+      order[j + 1] = order[j]
+      j = j - 1
+      moves = moves + 1
+    end
+    order[j + 1] = v
+    if moves > budget then
+      ok = false
+      break
+    end
+  end
+  if not ok then
+    for i = 1, n do order[i] = i end
+    table.sort(order, less)
+  end
+
+  local sorted = {}
+  tinted = false
+  for i = 1, n do
+    local k = order[i]
+    sorted[i] = list[k]
+    draw_entity(list[k], fns[k] or nil)
+  end
+  untint(moon.gfx)
+  self._draw_prev = sorted
 end
 
 ---Outline bodies and entity anchors (F3 debug view).

@@ -572,7 +572,7 @@ function M.overlay()
   local stack = moon.scene.stack
   local first = #stack
   while first > 1 and stack[first].draw_below do first = first - 1 end
-  for i = first, #stack do
+  for i = math.max(first, 1), #stack do    -- (empty while the first scene fades in)
     local inst = stack[i].inst
     if inst and inst.def.ui then inst.def.ui(inst) end
     -- messages belong to the game scene: modal screens above it cover them
