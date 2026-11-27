@@ -77,6 +77,11 @@ local function handle_input()
     moon.input.text() -- drop the ` character
   end
   if key("f3") then M.show_shapes = not M.show_shapes end
+  if key("f2") and package.loaded["moon.app"] and moon.app.running then require("moon.editor").toggle() end
+  if key("f4") then
+    local prof = require("moon.prof")
+    if moon.input.key_down("left_shift") then prof.export() else prof.toggle() end
+  end
   if key("f5") then moon.sys.reload() end
   if key("f12") then moon.gfx.screenshot(("screenshot-%d.png"):format(os.time())) end
   if M.console_open then

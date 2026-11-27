@@ -75,6 +75,8 @@ pub threadlocal var tick_dt: f64 = 1.0 / 60.0;
 pub threadlocal var frame_dt: f64 = 0;
 pub threadlocal var alpha: f64 = 0;
 pub threadlocal var quit_requested: bool = false;
+/// Process exit code asked for by moon.sys.quit(code) (tools, tests); the app may raise it.
+pub var exit_code_request: u8 = 0;
 pub threadlocal var reload_requested: bool = false;
 
 /// Command-line options that influence runtime behavior.
@@ -87,6 +89,8 @@ pub const RunOptions = struct {
     replay: ?[]const u8 = null,
     test_dir: ?[]const u8 = null,
     save_dir: ?[]const u8 = null,
+    /// run a Lua tool from moon.tools instead of the game (moon2d check / locale / test)
+    tool: ?[]const u8 = null,
     args: []const []const u8 = &.{},
 };
 pub var run_opts: RunOptions = .{};

@@ -12,6 +12,7 @@ const log = @import("../core/log.zig");
 const bind = @import("../lua/bind.zig");
 const c = @import("../lua/c.zig");
 const font = @import("font.zig");
+const aseprite = @import("../core/aseprite.zig");
 
 const Color = bind.Color;
 const Vec2 = bind.Vec2;
@@ -607,6 +608,7 @@ fn optNum(l: *c.State, idx: c_int, def: f32) f32 {
 pub const lua_api = .{
     .image = image,
     .new_image = newImage,
+    .aseprite = asepriteLoad,
     .canvas = canvas,
     .shader = shader,
     .batch = batch,
@@ -662,6 +664,7 @@ pub const lua_api = .{
 pub const lua_docs = .{
     .image = .{ "path: string, opts?: {filter?: 'nearest'|'linear'}", "moon.Image", "Load an image (cached by path, hot-reloaded on change)." },
     .new_image = .{ "w: integer, h: integer, rgba?: string|fun(x: integer, y: integer): color", "moon.Image", "Create an image from raw RGBA bytes or a per-pixel function." },
+    .aseprite = .{ "path: string", "{image: moon.Image, width: integer, height: integer, frames: {x: integer, y: integer, w: integer, h: integer, duration: number}[], tags: {name: string, from: integer, to: integer, direction: string, ['repeat']: integer}[], slices: {name: string, x: integer, y: integer, w: integer, h: integer, center?: integer[], pivot?: integer[]}[]}", "Load an .aseprite/.ase file directly: visible layers composited into a sprite sheet image, frame rectangles and durations (seconds), tags (1-based frames; direction forward|reverse|pingpong|pingpong_reverse) and slices (first key; 9-slice center and pivot)." },
     .canvas = .{ "w: integer, h: integer, opts?: {filter?: 'nearest'|'linear'}", "moon.Canvas", "Create an off-screen render target." },
     .shader = .{ "source: string", "moon.Shader", "Create a pixel shader. Write `vec4 effect(vec4 color, sampler2D tex, vec2 uv, vec2 px)`; full GLSL (with #version) is used as is. Uniforms moon_time and moon_resolution are provided." },
     .batch = .{ "img: moon.Image|moon.Canvas", "moon.Batch", "Sprite batch: many sprites of one texture, drawn in a single call from Zig." },
@@ -703,7 +706,7 @@ pub const lua_docs = .{
     .dimensions = .{ "", "integer, integer", "Virtual width and height." },
     .set_post = .{ "...: moon.Shader", "", "Post-processing chain applied when the frame is presented (no arguments clears it)." },
     .set_clear_color = .{ "c: color, letterbox?: color", "", "Color the main canvas is cleared to each frame, and the letterbox bars color." },
-    .screenshot = .{ "path: string", "boolean", "Save the current frame as PNG into the save directory: the virtual-resolution canvas, or the canvas scaled to the window (text included) with conf.hires_text." },
+    .screenshot = .{ "path: string", "boolean", "Save the frame as shown (canvas, hi-res text, ui layer, overlays), cropped to the game area, as PNG into the save directory." },
     .to_virtual = .{ "sx: number, sy: number", "number, number", "Convert window coordinates to virtual coordinates." },
     .view = .{ "", "number, number, number, number", "Where the game canvas sits in the window: x, y, scale_x, scale_y (for overlays drawn in window space)." },
     .ui_begin = .{ "", "", "In moon.overlay: draw in canvas coordinates straight to the window, above the canvas and its text (menus, HUD), with sharp text. End with ui_end()." },
@@ -717,6 +720,99 @@ fn image(p: []const u8, opts: ?ImageOpts) !Image {
     const o = opts orelse ImageOpts{};
     const slot = loadTexture(p, o.filter) catch |e| return bind.fail("cannot load '{s}' ({s})", .{ p, @errorName(e) });
     return .{ .slot = slot };
+}
+
+fn asepriteLoad(l: *c.State, p: []const u8) !bind.Pushed {
+    const data = engine.vfs.read(p) catch |e| return bind.fail("cannot read '{s}' ({s})", .{ p, @errorName(e) });
+    defer engine.gpa.free(data);
+    var spr = aseprite.decode(engine.gpa, data) catch |e| return bind.fail("'{s}' is not a readable Aseprite file ({s})", .{ p, @errorName(e) });
+    defer spr.deinit();
+    const n = spr.frames.len;
+    if (n == 0) return bind.fail("'{s}' has no frames", .{p});
+    const fw: usize = spr.w;
+    const fh: usize = spr.h;
+    const cols: usize = @max(1, @min(n, 4096 / fw));
+    const rows: usize = (n + cols - 1) / cols;
+    var img = rl.genImageColor(@intCast(cols * fw), @intCast(rows * fh), rl.Color.blank);
+    defer rl.unloadImage(img);
+    img.format = .uncompressed_r8g8b8a8;
+    const pixels: [*]u8 = @ptrCast(img.data);
+    const stride = cols * fw * 4;
+    for (spr.frames, 0..) |f, i| {
+        const ox = (i % cols) * fw;
+        const oy = (i / cols) * fh;
+        for (0..fh) |y| @memcpy(pixels[(oy + y) * stride + ox * 4 ..][0 .. fw * 4], f[y * fw * 4 ..][0 .. fw * 4]);
+    }
+    const slot = try allocSlot();
+    const t = tex(slot);
+    t.* = .{ .alive = true, .refs = 1, .filter = engine.conf.filter };
+    try uploadImage(t, img);
+    t.path = try engine.gpa.dupe(u8, p);
+
+    c.lua_createtable(l, 0, 6);
+    const res = c.lua_gettop(l);
+    _ = bind.pushUser(l, Image, .{ .slot = slot });
+    c.lua_setfield(l, res, "image");
+    bind.setInt(l, res, "width", @intCast(fw));
+    bind.setInt(l, res, "height", @intCast(fh));
+    c.lua_createtable(l, @intCast(n), 0);
+    for (0..n) |i| {
+        c.lua_createtable(l, 0, 5);
+        bind.setInt(l, -1, "x", @intCast((i % cols) * fw));
+        bind.setInt(l, -1, "y", @intCast((i / cols) * fh));
+        bind.setInt(l, -1, "w", @intCast(fw));
+        bind.setInt(l, -1, "h", @intCast(fh));
+        bind.setNum(l, -1, "duration", @as(f64, @floatFromInt(spr.durations[i])) / 1000.0);
+        c.lua_rawseti(l, -2, @intCast(i + 1));
+    }
+    c.lua_setfield(l, res, "frames");
+    c.lua_createtable(l, @intCast(spr.tags.len), 0);
+    for (spr.tags, 0..) |tg, i| {
+        c.lua_createtable(l, 0, 5);
+        bind.setStr(l, -1, "name", tg.name);
+        bind.setInt(l, -1, "from", @as(i64, tg.from) + 1);
+        bind.setInt(l, -1, "to", @as(i64, tg.to) + 1);
+        bind.setStr(l, -1, "direction", switch (tg.direction) {
+            1 => "reverse",
+            2 => "pingpong",
+            3 => "pingpong_reverse",
+            else => "forward",
+        });
+        bind.setInt(l, -1, "repeat", tg.repeat);
+        c.lua_rawseti(l, -2, @intCast(i + 1));
+    }
+    c.lua_setfield(l, res, "tags");
+    c.lua_createtable(l, @intCast(spr.slices.len), 0);
+    for (spr.slices, 0..) |sl, i| {
+        c.lua_createtable(l, 0, 7);
+        bind.setStr(l, -1, "name", sl.name);
+        if (sl.keys.len > 0) {
+            const k = sl.keys[0];
+            bind.setInt(l, -1, "x", k.x);
+            bind.setInt(l, -1, "y", k.y);
+            bind.setInt(l, -1, "w", k.w);
+            bind.setInt(l, -1, "h", k.h);
+            if (k.center) |cr| {
+                c.lua_createtable(l, 4, 0);
+                for (cr, 0..) |v, j| {
+                    c.lua_pushinteger(l, v);
+                    c.lua_rawseti(l, -2, @intCast(j + 1));
+                }
+                c.lua_setfield(l, -2, "center");
+            }
+            if (k.pivot) |pv| {
+                c.lua_createtable(l, 2, 0);
+                c.lua_pushinteger(l, pv[0]);
+                c.lua_rawseti(l, -2, 1);
+                c.lua_pushinteger(l, pv[1]);
+                c.lua_rawseti(l, -2, 2);
+                c.lua_setfield(l, -2, "pivot");
+            }
+        }
+        c.lua_rawseti(l, -2, @intCast(i + 1));
+    }
+    c.lua_setfield(l, res, "slices");
+    return .{ .n = 1 };
 }
 
 fn newImage(l: *c.State, w: i32, h: i32, src: bind.Index) !Image {

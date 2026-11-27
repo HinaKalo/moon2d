@@ -540,13 +540,22 @@ end
 function World:update(dt)
   self.tick = self.tick + 1
   self.updating = self.updating + 1
+  local prof = package.loaded["moon.prof"]
+  if prof and not prof.on then prof = nil end
   -- prefab behavior
+  local pt = prof and prof.begin("world: prefab update")
   local list = { table.unpack(self.entities) }
   for i = 1, #list do
     local e = list[i]
     if not e._dead and e.update then e:update(dt) end
   end
-  for _, s in ipairs(self.systems or M.systems) do run_system(self, s, dt) end
+  if prof then prof.finish(pt) end
+  for _, s in ipairs(self.systems or M.systems) do
+    local st = prof and prof.begin("system: " .. s.name)
+    run_system(self, s, dt)
+    if prof then prof.finish(st) end
+  end
+  local bt = prof and prof.begin("world: motion/anim/lifetime")
   -- built-in components
   for i = 1, #list do
     local e = list[i]
@@ -578,6 +587,7 @@ function World:update(dt)
       if e.anim and not e._dead then step_anim(e, dt) end
     end
   end
+  if prof then prof.finish(bt) end
   self.updating = self.updating - 1
   if self.updating == 0 then self:flush() end
 end
@@ -596,7 +606,7 @@ local function draw_entity(e)
       local frame = cur.frames[e.anim.index or 1]
       local f = def.sheet.frames[frame]
       if f then
-        local ox, oy = (e.anim.ox or def.ox or f.w / 2), (e.anim.oy or def.oy or f.h)
+        local ox, oy = (e.anim.ox or def.ox or (def.sheet.fw or f.w) / 2), (e.anim.oy or def.oy or def.sheet.fh or f.h)
         if e.color then g.set_color(e.color) end
         def.sheet:draw(frame, e.x, e.y, e.angle or 0, sx, sy, ox, oy)
         if e.color then g.set_color("white") end

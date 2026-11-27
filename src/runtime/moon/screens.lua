@@ -28,6 +28,7 @@ M.texts = {
     gamepad = "Gamepad", empty = "Empty", slot = "Slot", autosave = "Autosave", retry = "Retry",
     game_over = "Game over", victory = "Victory", credits = "Credits", loading = "Loading",
     yes = "Yes", no = "No", saved = "Saved", loaded = "Loaded", save_failed = "Save failed",
+    mods = "Mods", restart_note = "Changes apply when the game restarts.",
     quit_confirm = "Return to the title screen? Unsaved progress is lost.",
     ["action.left"] = "Left", ["action.right"] = "Right", ["action.up"] = "Up", ["action.down"] = "Down",
     ["action.confirm"] = "Confirm", ["action.cancel"] = "Cancel", ["action.pause"] = "Pause",
@@ -41,6 +42,7 @@ M.texts = {
     gamepad = "手柄", empty = "空", slot = "存档", autosave = "自动存档", retry = "再来一次",
     game_over = "游戏结束", victory = "胜利", credits = "制作人员", loading = "加载中",
     yes = "确定", no = "取消", saved = "已保存", loaded = "已读取", save_failed = "保存失败",
+    mods = "模组", restart_note = "重启游戏后生效。",
     quit_confirm = "回到标题画面？未保存的进度会丢失。",
     ["action.left"] = "左", ["action.right"] = "右", ["action.up"] = "上", ["action.down"] = "下",
     ["action.confirm"] = "确认", ["action.cancel"] = "取消", ["action.pause"] = "暂停",
@@ -243,6 +245,11 @@ M.settings = {
       widgets[#widgets + 1] = function()
         if ui.button(t("controls"), { id = "controls" }) then app.push("controls") end
       end
+      if #moon.mods > 0 then
+        widgets[#widgets + 1] = function()
+          if ui.button(t("mods"), { id = "mods" }) then app.push("mods") end
+        end
+      end
       for i = 1, #widgets, 2 do
         ui.row(widgets[i + 1] and 2 or 1)
         widgets[i]()
@@ -325,6 +332,34 @@ M.controls = {
       end
       ui.finish()
     end)
+  end,
+}
+
+-- ------------------------------------------------------------------ mods
+
+M.mods = {
+  modal = true,
+  update = function(self)
+    if self._age and self._age > 1 and ui.back() then moon.app.back() end
+    self._age = (self._age or 0) + 1
+  end,
+  ui = function(self)
+    dim()
+    local sw, sh = g.dimensions()
+    local w = math.floor(sw * 0.7)
+    ui.begin()
+    ui.panel(panel_x(w), math.floor(sh * 0.1), w, nil, { id = "mods:panel", title = t("mods") })
+    for _, m in ipairs(moon.mods) do
+      local on = moon.prefs.get("mods." .. m.id)
+      if on == nil then on = m.active end
+      local label = m.name .. (m.version and ("  " .. m.version) or "")
+      local nv = ui.checkbox(label, on, { id = "mod:" .. m.id })
+      if nv ~= on then moon.prefs.set("mods." .. m.id, nv) end
+    end
+    ui.label(t("restart_note"), { color = ui.theme.dim })
+    if ui.button(t("back"), { id = "back" }) then moon.app.back() end
+    ui.end_panel()
+    ui.finish()
   end,
 }
 

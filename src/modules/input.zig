@@ -127,6 +127,8 @@ const Event = struct { kind: []const u8, seq: u64, data: []u8 };
 var rec_events: std.ArrayList(Event) = .empty;
 var replay_events: std.ArrayList(Event) = .empty;
 pub var rec_seed: i64 = 0;
+/// game arguments stored in the recording (a replay without -- args uses them)
+pub var replay_args: []const []const u8 = &.{};
 
 // ---------------------------------------------------------------- name parsing
 fn keyFromName(name: []const u8) ?u16 {
@@ -428,6 +430,7 @@ pub fn recordHash(at_tick: u64, hash: u64) void {
 /// Text format (diff-friendly):
 ///   MOONREC1 <seed> <ticks>
 ///   actions <name> <name> ...
+///   args <arg> <arg> ...               (the game arguments of the recorded run, optional)
 ///   <bits hex> <mx> <my> <mouse> <v1> <v2> ... [k<code>,<code>...]   (one line per tick)
 ///   raw button codes: keys 1..511 (raylib key codes, e.g. 256 = escape, 32 = space),
 ///   gamepad buttons 1000 + pad * 32 + button
@@ -442,6 +445,11 @@ pub fn saveRecording() void {
     out.print(w, "MOONREC1 {d} {d}\nactions", .{ rec_seed, rec_frames.items.len }) catch return;
     for (rec_names.items) |n| out.print(w, " {s}", .{n}) catch return;
     out.append(w, '\n') catch return;
+    if (engine.run_opts.args.len > 0) {
+        out.appendSlice(w, "args") catch return;
+        for (engine.run_opts.args) |arg| out.print(w, " {s}", .{arg}) catch return;
+        out.append(w, '\n') catch return;
+    }
     for (rec_frames.items, 0..) |f, fi| {
         out.print(w, "{x} {d:.3} {d:.3} {d}", .{ f.bits, f.mx, f.my, f.mouse }) catch return;
         const end = if (fi + 1 < rec_frames.items.len) rec_frames.items[fi + 1].values_start else @as(u32, @intCast(rec_values.items.len));
@@ -489,6 +497,12 @@ pub fn loadReplay(path: []const u8) !void {
         if (ln.len == 0) continue;
         var t = std.mem.tokenizeScalar(u8, ln, ' ');
         const first = t.next() orelse continue;
+        if (std.mem.eql(u8, first, "args")) {
+            var list: std.ArrayList([]const u8) = .empty;
+            while (t.next()) |arg| try list.append(engine.arena, engine.dupe(arg));
+            replay_args = list.items;
+            continue;
+        }
         if (std.mem.eql(u8, first, "event")) {
             const kind = t.next() orelse continue;
             const seq = try std.fmt.parseInt(u64, t.next() orelse continue, 10);

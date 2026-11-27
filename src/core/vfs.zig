@@ -85,6 +85,38 @@ pub const Vfs = struct {
         try self.mounts.append(self.gpa, .{ .dir = .{ .root = try self.gpa.dupe(u8, path), .handle = handle } });
     }
 
+    /// The game's own folder: the first directory mount (null for packed games).
+    fn baseDir(self: *Vfs) ?struct { root: []const u8, handle: Dir } {
+        for (self.mounts.items) |m| switch (m) {
+            .dir => |d| return .{ .root = d.root, .handle = d.handle },
+            .pak => {},
+        };
+        return null;
+    }
+
+    /// Write a file into the game folder (development tools: the editor, locale export). Written to
+    /// a temporary file first, then renamed over the old one.
+    pub fn writeGameFile(self: *Vfs, raw_path: []const u8, data: []const u8) !void {
+        var buf: [512]u8 = undefined;
+        const path = try normalize(raw_path, &buf);
+        const base = self.baseDir() orelse return error.NotFound;
+        if (std.fs.path.dirname(path)) |parent| try base.handle.createDirPath(self.io, parent);
+        var tmp_buf: [520]u8 = undefined;
+        const tmp = try std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path});
+        try base.handle.writeFile(self.io, .{ .sub_path = tmp, .data = data });
+        try base.handle.rename(tmp, base.handle, path, self.io);
+    }
+
+    /// Mount a sub-folder of the game folder over everything mounted so far (mods).
+    pub fn mountSub(self: *Vfs, raw_path: []const u8) !void {
+        var buf: [512]u8 = undefined;
+        const path = try normalize(raw_path, &buf);
+        const base = self.baseDir() orelse return error.NotFound;
+        const full = try std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ base.root, path });
+        defer self.gpa.free(full);
+        try self.mountDir(full);
+    }
+
     /// Takes ownership of `data`.
     pub fn mountPakData(self: *Vfs, data: []const u8) !void {
         var index: std.StringHashMapUnmanaged(PakEntry) = .empty;

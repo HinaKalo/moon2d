@@ -3,6 +3,10 @@
 //!   moon2d [game_dir|game.pak] [options] [-- game args...]
 //!   moon2d new <dir> [template]               create a game (templates: blank, platformer, rpg)
 //!   moon2d gen <kind> <name> [--game dir]     add a scene/entity/system/ui/data/level file
+//!   moon2d assets search <words> | add <id>   the moon asset library (assets.moonl.cloud)
+//!   moon2d check <game>                       check data, prefabs, scenes, levels, assets, locales
+//!   moon2d locale <game> export|import [csv]  translations as one CSV file
+//!   moon2d test <game>                        the game's tests/*.lua and tests/replays/*.rec
 //!
 //!   --headless              no window/audio (scripts, CI)
 //!   --frames N              run N frames then quit (deterministic timing)
@@ -21,6 +25,7 @@ const app = @import("core/app.zig");
 const vfs_mod = @import("core/vfs.zig");
 const docs = @import("tools/docs.zig");
 const scaffold = @import("tools/scaffold.zig");
+const assets_cli = @import("tools/assets_cli.zig");
 const web = @import("core/web.zig");
 
 comptime {
@@ -56,6 +61,13 @@ pub fn main(init: std.process.Init) u8 {
         }
         return scaffold.newGame(argv[2], if (argv.len >= 4) argv[3] else null);
     }
+    if (argv.len >= 3 and std.mem.eql(u8, argv[1], "assets")) {
+        const rest: []const []const u8 = @ptrCast(argv[3..]);
+        if (std.mem.eql(u8, argv[2], "search")) return assets_cli.search(rest);
+        if (std.mem.eql(u8, argv[2], "add")) return assets_cli.add(rest);
+        log.err("usage: moon2d assets search <words...> | moon2d assets add <id...> [--game dir]", .{});
+        return 1;
+    }
     if (argv.len >= 2 and std.mem.eql(u8, argv[1], "gen")) {
         if (argv.len < 4) {
             log.err("usage: moon2d gen <scene|entity|system|ui|data|level> <name> [--game dir]", .{});
@@ -70,6 +82,19 @@ pub fn main(init: std.process.Init) u8 {
     var extra: std.ArrayList([]const u8) = .empty;
     var mounts: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
+    // tools that run inside a game: moon2d check <game> / moon2d locale <game> export|import
+    if (argv.len >= 2 and (std.mem.eql(u8, argv[1], "check") or std.mem.eql(u8, argv[1], "locale"))) {
+        opts.tool = argv[1];
+        opts.headless = true;
+        i = 2;
+    }
+    if (argv.len >= 2 and std.mem.eql(u8, argv[1], "test")) {
+        if (argv.len < 3) {
+            log.err("usage: moon2d test <game>", .{});
+            return 1;
+        }
+        return testGame(argv[2]);
+    }
     while (i < argv.len) : (i += 1) {
         const a: []const u8 = argv[i];
         const next = struct {
@@ -102,6 +127,9 @@ pub fn main(init: std.process.Init) u8 {
             opts.replay = next(argv, &i, a) orelse return 1;
         } else if (std.mem.eql(u8, a, "--test")) {
             opts.test_dir = next(argv, &i, a) orelse return 1;
+        } else if (std.mem.eql(u8, a, "--tool")) {
+            opts.tool = next(argv, &i, a) orelse return 1;
+            opts.headless = true;
         } else if (std.mem.eql(u8, a, "--save-dir")) {
             opts.save_dir = next(argv, &i, a) orelse return 1;
         } else if (std.mem.eql(u8, a, "--mount")) {
@@ -176,6 +204,57 @@ pub fn main(init: std.process.Init) u8 {
         return 1;
     }
     return app.run();
+}
+
+/// moon2d test <game>: the game's tests/*.lua (moon.test, with the game's files available), then
+/// every tests/replays/*.rec replayed headless (a divergence fails). Each runs in a child process.
+fn testGame(game: []const u8) u8 {
+    const io = engine.io;
+    const a = engine.gpa;
+    const self_exe = std.process.executablePathAlloc(io, a) catch return 1;
+    defer a.free(self_exe);
+    const save = ".moon-test-save/game-tests";
+    var failed: u32 = 0;
+    var runs: u32 = 0;
+    const cwd = std.Io.Dir.cwd();
+    const tests_dir = std.fmt.allocPrint(a, "{s}/tests", .{game}) catch return 1;
+    defer a.free(tests_dir);
+    if (cwd.openDir(io, tests_dir, .{})) |d| {
+        var dd = d;
+        dd.close(io);
+        runs += 1;
+        if (!runChild(&.{ self_exe, game, "--tool", "test", "--save-dir", save })) failed += 1;
+    } else |_| log.info("no {s}", .{tests_dir});
+    const rec_dir = std.fmt.allocPrint(a, "{s}/tests/replays", .{game}) catch return 1;
+    defer a.free(rec_dir);
+    if (cwd.openDir(io, rec_dir, .{ .iterate = true })) |d| {
+        var dd = d;
+        defer dd.close(io);
+        var it = dd.iterate();
+        while (it.next(io) catch null) |e| {
+            if (e.kind != .file or !std.mem.endsWith(u8, e.name, ".rec")) continue;
+            const rec = std.fmt.allocPrint(a, "{s}/{s}", .{ rec_dir, e.name }) catch continue;
+            defer a.free(rec);
+            log.info("-- replay {s}", .{e.name});
+            runs += 1;
+            if (!runChild(&.{ self_exe, game, "--headless", "--replay", rec, "--save-dir", save })) failed += 1;
+        }
+    } else |_| {}
+    if (failed > 0) {
+        log.err("test: {d} of {d} run(s) failed", .{ failed, runs });
+        return 1;
+    }
+    log.info("test: {d} run(s) passed", .{runs});
+    return 0;
+}
+
+fn runChild(argv: []const []const u8) bool {
+    var child = std.process.spawn(engine.io, .{ .argv = argv }) catch |e| {
+        log.err("cannot start {s}: {s}", .{ argv[0], @errorName(e) });
+        return false;
+    };
+    const term = child.wait(engine.io) catch return false;
+    return term.success();
 }
 
 fn pack(dir: []const u8, out: []const u8) u8 {

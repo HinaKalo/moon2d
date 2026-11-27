@@ -17,7 +17,7 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `frame` | `` | `integer` | Rendered frame counter. |
 | `tick` | `` | `integer` | Fixed tick counter. |
 | `fps` | `` | `integer` | Frames per second. |
-| `quit` | `` | `` | Quit after the current frame. |
+| `quit` | `code?: integer` | `` | Quit after the current frame (with a process exit code, for tools and tests). |
 | `reload` | `` | `` | Reload all Lua code after the current frame (like a hot reload). |
 | `platform` | `` | `'windows'\|'linux'\|'macos'\|'web'` | Platform name. |
 | `args` | `` | `string[]` | Extra command-line arguments passed to the game. |
@@ -43,6 +43,7 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 |---|---|---|---|
 | `image` | `path: string, opts?: {filter?: 'nearest'\|'linear'}` | `moon.Image` | Load an image (cached by path, hot-reloaded on change). |
 | `new_image` | `w: integer, h: integer, rgba?: string\|fun(x: integer, y: integer): color` | `moon.Image` | Create an image from raw RGBA bytes or a per-pixel function. |
+| `aseprite` | `path: string` | `{image: moon.Image, width: integer, height: integer, frames: {x: integer, y: integer, w: integer, h: integer, duration: number}[], tags: {name: string, from: integer, to: integer, direction: string, ['repeat']: integer}[], slices: {name: string, x: integer, y: integer, w: integer, h: integer, center?: integer[], pivot?: integer[]}[]}` | Load an .aseprite/.ase file directly: visible layers composited into a sprite sheet image, frame rectangles and durations (seconds), tags (1-based frames; direction forward\|reverse\|pingpong\|pingpong_reverse) and slices (first key; 9-slice center and pivot). |
 | `canvas` | `w: integer, h: integer, opts?: {filter?: 'nearest'\|'linear'}` | `moon.Canvas` | Create an off-screen render target. |
 | `shader` | `source: string` | `moon.Shader` | Create a pixel shader. Write `vec4 effect(vec4 color, sampler2D tex, vec2 uv, vec2 px)`; full GLSL (with #version) is used as is. Uniforms moon_time and moon_resolution are provided. |
 | `batch` | `img: moon.Image\|moon.Canvas` | `moon.Batch` | Sprite batch: many sprites of one texture, drawn in a single call from Zig. |
@@ -84,7 +85,7 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `dimensions` | `` | `integer, integer` | Virtual width and height. |
 | `set_post` | `...: moon.Shader` | `` | Post-processing chain applied when the frame is presented (no arguments clears it). |
 | `set_clear_color` | `c: color, letterbox?: color` | `` | Color the main canvas is cleared to each frame, and the letterbox bars color. |
-| `screenshot` | `path: string` | `boolean` | Save the current frame as PNG into the save directory: the virtual-resolution canvas, or the canvas scaled to the window (text included) with conf.hires_text. |
+| `screenshot` | `path: string` | `boolean` | Save the frame as shown (canvas, hi-res text, ui layer, overlays), cropped to the game area, as PNG into the save directory. |
 | `to_virtual` | `sx: number, sy: number` | `number, number` | Convert window coordinates to virtual coordinates. |
 | `view` | `` | `number, number, number, number` | Where the game canvas sits in the window: x, y, scale_x, scale_y (for overlays drawn in window space). |
 | `ui_begin` | `` | `` | In moon.overlay: draw in canvas coordinates straight to the window, above the canvas and its text (menus, HUD), with sharp text. End with ui_end(). |
@@ -244,6 +245,8 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `write_raw` | `name: string, data: string` | `boolean, string?` | Write a plain file into the save directory (settings, exports). |
 | `read_raw` | `name: string` | `string?` | Read a plain file from the save directory. |
 | `save_dir` | `` | `string?` | Absolute path of the save directory. |
+| `write_game` | `path: string, data: string` | `boolean, string?` | Development tools: write a file into the game folder (not for packed games or the web). |
+| `mount` | `path: string` | `boolean, string?` | Mount a sub-folder of the game folder over the game (mods): its files win from now on. |
 
 ## moon.json
 
@@ -433,62 +436,66 @@ Loaded on first use as `moon.<name>`. Sources (usage notes at the top of each fi
 
 - `moon.bt`
 - `moon.ui`
-- `moon.ecs`
 - `moon.app`
-- `moon.kit`
 - `moon.bgm`
-- `moon.hud`
 - `moon.vec`
+- `moon.ecs`
+- `moon.kit`
+- `moon.hud`
 - `moon.fsm`
-- `moon.save`
-- `moon.undo`
-- `moon.data`
-- `moon.util`
-- `moon.anim`
-- `moon.feel`
 - `moon.grid`
-- `moon.boot`
-- `moon.test`
+- `moon.anim`
 - `moon.post`
-- `moon.debug`
-- `moon.tween`
-- `moon.level`
-- `moon.class`
-- `moon.timer`
+- `moon.boot`
+- `moon.prof`
+- `moon.save`
+- `moon.feel`
+- `moon.data`
+- `moon.test`
+- `moon.util`
+- `moon.undo`
 - `moon.world`
+- `moon.level`
+- `moon.event`
+- `moon.tween`
+- `moon.tools`
+- `moon.timer`
+- `moon.debug`
 - `moon.story`
 - `moon.scene`
-- `moon.event`
+- `moon.class`
 - `moon.prefs`
-- `moon.locale`
-- `moon.kit.td`
-- `moon.assets`
-- `moon.camera`
+- `moon.editor`
 - `moon.kit.ai`
 - `moon.action`
-- `moon.effects`
-- `moon.inspect`
+- `moon.camera`
+- `moon.assets`
+- `moon.locale`
+- `moon.kit.td`
+- `moon.luadata`
 - `moon.screens`
-- `moon.kit.dice`
-- `moon.kit.shop`
-- `moon.kit.loot`
-- `moon.dialogue`
+- `moon.inspect`
+- `moon.effects`
 - `moon.cutscene`
+- `moon.kit.shop`
 - `moon.controls`
+- `moon.kit.loot`
+- `moon.kit.dice`
+- `moon.dialogue`
 - `moon.kit.turns`
 - `moon.kit.waves`
-- `moon.kit.cards`
 - `moon.kit.stats`
-- `moon.kit.status`
+- `moon.kit.cards`
 - `moon.kit.wallet`
-- `moon.platformer`
-- `moon.kit.combat`
 - `moon.kit.quests`
+- `moon.platformer`
+- `moon.kit.status`
 - `moon.kit.ledger`
+- `moon.kit.combat`
 - `moon.kit.tactics`
-- `moon.kit.crafting`
 - `moon.kit.progress`
-- `moon.kit.equipment`
-- `moon.kit.abilities`
+- `moon.kit.crafting`
 - `moon.kit.inventory`
+- `moon.kit.abilities`
+- `moon.kit.equipment`
 - `moon.kit.checkpoint`

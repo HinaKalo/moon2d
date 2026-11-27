@@ -47,8 +47,43 @@ local function call(name, ...)
   if f then return f(...) end
 end
 
+-- Mods: mods/<name>/ folders (optionally with mod.lua = { name, version, order, enabled, author })
+-- are mounted over the game in order, so their files override and extend the game's. The player
+-- turns them on and off in the settings (prefs "mods.<folder>"); a change applies on restart.
+moon.mods = {}
+local function mount_mods()
+  if not moon.fs.is_dir("mods") then return end
+  local list = {}
+  for _, e in ipairs(moon.fs.list("mods")) do
+    if e.dir then
+      local path = "mods/" .. e.name
+      local info = { id = e.name, name = e.name, order = 0, path = path }
+      if moon.fs.exists(path .. "/mod.lua") then
+        local chunk = loadfile(path .. "/mod.lua")
+        local ok, t = pcall(chunk or function() end)
+        if ok and type(t) == "table" then for k, v in pairs(t) do info[k] = v end end
+      end
+      local pref = moon.prefs.get("mods." .. e.name)
+      if pref == nil then info.active = info.enabled ~= false else info.active = pref end
+      list[#list + 1] = info
+    end
+  end
+  table.sort(list, function(a, b)
+    if a.order ~= b.order then return a.order < b.order end
+    return a.id < b.id
+  end)
+  for _, info in ipairs(list) do
+    if info.active then
+      local ok, err = moon.fs.mount(info.path)
+      if not ok then moon.sys.log("warn", "mod " .. info.id .. ": " .. tostring(err)) end
+    end
+    moon.mods[#moon.mods + 1] = info
+  end
+end
+
 -- A game is main.lua (callbacks), or folders run by moon.app (no main.lua, or conf.app = true).
 local function start_game(reloading)
+  if not reloading then mount_mods() end
   local has_main = moon.fs.exists("main.lua")
   if has_main then require("main") end
   local use_app = not has_main or moon.conf.app == true
@@ -61,6 +96,12 @@ local function start_game(reloading)
 end
 
 function moon._load()
+  -- moon2d check / locale / test: a tool runs instead of the game
+  if moon._tool then
+    local problems = require("moon.tools").run(moon._tool, moon.sys.args())
+    moon.sys.quit((problems or 0) > 0 and 1 or 0)
+    return
+  end
   -- the debug overlay (F1 stats, ` console, F3 shapes...) is on unless conf.debug = false
   if moon.debug_enabled then require("moon.debug") end
   if moon._saved_state then
@@ -79,6 +120,8 @@ local ticked = { "moon.app", "moon.feel", "moon.timer", "moon.tween", "moon.cuts
 local loaded = package.loaded
 
 function moon._tick(dt)
+  local prof = loaded["moon.prof"]
+  if prof then prof.phase_begin("tick") end
   for i = 1, #ticked do
     local m = loaded[ticked[i]]
     if m then m.update(dt) end
@@ -87,6 +130,7 @@ function moon._tick(dt)
   if rawget(moon, "hash") and moon.sys.tick() % 60 == 0 then
     moon.input.record_hash(moon.hash())
   end
+  if prof then prof.phase_end("tick") end
 end
 
 function moon._frame(dt)
@@ -96,17 +140,26 @@ function moon._frame(dt)
 end
 
 function moon._draw(alpha)
+  local prof = loaded["moon.prof"]
+  if prof then prof.phase_begin("draw") end
   local scene = loaded["moon.scene"]
   if scene then scene.draw(alpha) end
   call("draw", alpha)
+  if prof then prof.phase_end("draw") end
 end
 
 function moon._overlay()
+  local prof = loaded["moon.prof"]
+  if prof then prof.phase_begin("overlay") end
   local app = loaded["moon.app"]
   if app then app.overlay() end
   call("overlay")
   local dbg = loaded["moon.debug"]
   if dbg then dbg.overlay() end
+  if prof then
+    prof.phase_end("overlay")
+    prof.draw()
+  end
 end
 
 function moon._quit()

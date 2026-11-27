@@ -39,6 +39,7 @@ pub const templates = [_]Template{
         .{ .path = "levels/village.lua", .data = @embedFile("../templates/rpg/levels/village.lua") },
         .{ .path = "scenes/play.lua", .data = @embedFile("../templates/rpg/scenes/play.lua") },
         .{ .path = "scenes/bag.lua", .data = @embedFile("../templates/rpg/scenes/bag.lua") },
+        .{ .path = "tests/rules_test.lua", .data = @embedFile("../templates/rpg/tests/rules_test.lua") },
     } },
 };
 

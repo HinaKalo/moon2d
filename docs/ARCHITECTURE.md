@@ -132,6 +132,22 @@ messages, are drawn in the overlay between `gfx.ui_begin()` and `gfx.ui_end()`: 
 window resolution, above the canvas and its hi-res text. Before a hot reload, `app.persist()` puts
 the gameplay scene and its world into `moon.state`, and the next boot enters it again.
 
+## Tools
+
+- `src/core/aseprite.zig` decodes .aseprite files (layers composited, linked cels, tags, slices);
+  `gfx.aseprite` builds the sheet texture and moon.assets turns tags into animations.
+- `moon.editor` (F2) and `moon.prof` (F4) are Lua modules loaded by the debug overlay; the editor
+  pauses worlds through moon.app and writes files with `moon.fs.write_game` (desktop, unpacked).
+- `moon2d check|locale` start the game headless with `run_opts.tool`; boot.lua then runs
+  `moon.tools` instead of the game. `moon2d test` runs the game's tests and each
+  tests/replays/*.rec in child processes. Recordings keep the game arguments (`args` line).
+- `src/tools/assets_cli.zig` talks to the moon asset library: `/api/catalog` (cached a day) and
+  `/download/<id>.zip`.
+- Mods are sub-folders of `mods/`, mounted over the game by boot.lua (`moon.fs.mount`) before the
+  game's folders are read.
+- `zig build release` runs `zig build pack` (GUI, ReleaseFast) and `zig build web` into
+  zig-out/release/<game>/.
+
 ## Plain data (`moon.pack`)
 
 `moon.pack` encodes Lua values as deterministic MessagePack (sorted map keys, floats kept apart from

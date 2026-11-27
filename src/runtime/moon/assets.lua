@@ -1,6 +1,8 @@
 -- moon.assets — every file under assets/ by a logical key, loaded on first use.
 --
 --   assets/hero.png           image "hero"         moon.assets.image("hero")
+--   assets/hero.aseprite      anim  "hero"         Aseprite source file, read directly (tags -> animations,
+--                                                  a slice named "pivot" sets the origin)
 --   assets/hero.json (+ png)  anim  "hero"         Aseprite export (tags -> animations)
 --   assets/slime.anim.lua     anim  "slime"        { image = "slime", frame = { 16, 16 },
 --                                                     anims = { idle = { from = 1, to = 4, fps = 6 } } }
@@ -21,6 +23,7 @@ local kinds_by_ext = {
   ttf = "font", otf = "font",
   ldtk = "map", tmj = "map",
   json = "json", lua = "lua", csv = "text", txt = "text",
+  aseprite = "aseprite", ase = "aseprite",
 }
 
 local function add(key, kind, path)
@@ -45,7 +48,10 @@ local function scan(dir, prefix)
         local kind = kinds_by_ext[ext]
         local key = prefix .. base
         if kind == "sound" and (prefix:match("^music%.") or prefix:match("%.music%.")) then kind = "music" end
-        if kind == "lua" and base:match("%.anim$") then
+        if kind == "aseprite" then
+          add(key, "anim", path)
+          add(key, "ase", path)
+        elseif kind == "lua" and base:match("%.anim$") then
           add(key:sub(1, -6), "anim", path)
         elseif kind == "json" then
           add(key, "json", path)
@@ -129,7 +135,42 @@ end
 function M.path(key, kind) return path_of(key, kind or "image") end
 
 function M.image(key, opts)
+  local e = M.index[key]
+  if e and not e.image and e.ase then return M.anim_def(key).sheet.image end
   return cached("image", key, function() return moon.gfx.image(path_of(key, "image"), opts) end)
+end
+
+-- an .aseprite file as an animation definition
+local function from_aseprite(p)
+  local a = moon.gfx.aseprite(p)
+  local sheet = setmetatable({ image = a.image, frames = {}, fw = a.width, fh = a.height }, moon.anim.Sheet)
+  for i, f in ipairs(a.frames) do sheet.frames[i] = { x = f.x, y = f.y, w = f.w, h = f.h } end
+  local defs = {}
+  for _, tag in ipairs(a.tags) do
+    local frames, durs = {}, {}
+    for i = tag.from, tag.to do
+      frames[#frames + 1] = i
+      durs[#durs + 1] = a.frames[i].duration
+    end
+    if tag.direction == "reverse" or tag.direction == "pingpong_reverse" then
+      local rf, rd = {}, {}
+      for i = #frames, 1, -1 do rf[#rf + 1], rd[#rd + 1] = frames[i], durs[i] end
+      frames, durs = rf, rd
+    end
+    defs[tag.name] = { frames = frames, durations = durs, loop = (tag["repeat"] or 0) == 0, pingpong = tag.direction:match("pingpong") ~= nil }
+  end
+  if not next(defs) then
+    local frames, durs = {}, {}
+    for i, f in ipairs(a.frames) do frames[i], durs[i] = i, f.duration end
+    defs.default = { frames = frames, durations = durs }
+  end
+  local def = { sheet = sheet, anims = moon.anim.new(sheet, defs).anims, slices = a.slices }
+  for _, s in ipairs(a.slices) do
+    if (s.name == "pivot" or s.name == "origin") and s.pivot then
+      def.ox, def.oy = s.x + s.pivot[1], s.y + s.pivot[2]
+    end
+  end
+  return def
 end
 
 function M.sound(key, opts)
@@ -172,6 +213,7 @@ function M.anim_def(key)
       if e and e.image then return false end
       return false
     end
+    if p:match("%.aseprite$") or p:match("%.ase$") then return from_aseprite(p) end
     if p:match("%.lua$") then
       local chunk = assert(load(assert(moon.fs.read(p)), "@" .. p, "t", {}))
       local spec = chunk()

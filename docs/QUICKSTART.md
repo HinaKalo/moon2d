@@ -91,6 +91,13 @@ one with `scenes/<name>.lua`. Saving stores the gameplay scene, its world and `m
 hot reload keeps the running scene and world. Everything below still applies: a main.lua with
 callbacks works as before, and `conf.app = true` runs the folders alongside it.
 
+Tools while you work: F2 opens the editor (pause, step, inspect and change fields, drag and spawn
+entities, undo, "Save level" writes `levels/<name>.lua`), F4 the profiler. From the shell:
+`moon2d assets search slime` / `moon2d assets add <id> --game mygame` (moon asset library),
+`moon2d check mygame`, `moon2d test mygame` (tests/*.lua and tests/replays/*.rec; record one with
+`moon2d mygame --record mygame/tests/replays/run.rec -- play`), `moon2d locale mygame export`,
+`zig build release -Dgame=mygame`. Drop `.aseprite` files into assets/: tags become animations.
+
 ## 1. A game is a folder
 
 ```

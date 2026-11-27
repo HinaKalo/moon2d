@@ -21,6 +21,8 @@ pub const lua_api = .{
     .write_raw = writeRaw,
     .read_raw = readRaw,
     .save_dir = saveDir,
+    .write_game = writeGame,
+    .mount = mount,
 };
 
 pub const lua_docs = .{
@@ -36,7 +38,34 @@ pub const lua_docs = .{
     .write_raw = .{ "name: string, data: string", "boolean, string?", "Write a plain file into the save directory (settings, exports)." },
     .read_raw = .{ "name: string", "string?", "Read a plain file from the save directory." },
     .save_dir = .{ "", "string?", "Absolute path of the save directory." },
+    .write_game = .{ "path: string, data: string", "boolean, string?", "Development tools: write a file into the game folder (not for packed games or the web)." },
+    .mount = .{ "path: string", "boolean, string?", "Mount a sub-folder of the game folder over the game (mods): its files win from now on." },
 };
+
+fn writeGame(l: *c.State, path: []const u8, data: []const u8) bind.Pushed {
+    if (engine.is_web) {
+        c.lua_pushboolean(l, 0);
+        bind.pushStr(l, "not available on the web");
+        return .{ .n = 2 };
+    }
+    engine.vfs.writeGameFile(path, data) catch |e| {
+        c.lua_pushboolean(l, 0);
+        bind.pushFmt(l, "cannot write '{s}': {s}", .{ path, @errorName(e) });
+        return .{ .n = 2 };
+    };
+    c.lua_pushboolean(l, 1);
+    return .{ .n = 1 };
+}
+
+fn mount(l: *c.State, path: []const u8) bind.Pushed {
+    engine.vfs.mountSub(path) catch |e| {
+        c.lua_pushboolean(l, 0);
+        bind.pushFmt(l, "cannot mount '{s}': {s}", .{ path, @errorName(e) });
+        return .{ .n = 2 };
+    };
+    c.lua_pushboolean(l, 1);
+    return .{ .n = 1 };
+}
 
 fn read(l: *c.State, path: []const u8) bind.Pushed {
     const data = engine.vfs.read(path) catch |e| {

@@ -47,6 +47,7 @@ and the title screen, pause menu, settings, rebinding, save slots and game over 
 | Data & saves | JSON, deterministic binary encoding with deep copy/equal/diff/patch and stable hashes (`moon.pack`), data tables with schema/reference validation, atomic checksummed saves with backup and migrations, settings |
 | Online | Asynchronous HTTP(S) requests (`moon.http`; worker threads on desktop, fetch on the web; responses recorded for replays), `wait.await` in coroutine scripts |
 | UI | Immediate-mode UI (mouse/keyboard/gamepad), nine-slice skins, debug overlay with console, stats, shape view |
+| Tools | `.aseprite` files loaded directly (layers, tags, slices); in-game editor (F2: pause/step/speed, entity inspector, drag, spawn, undo, write levels and data tables back); profiler (F4, chrome trace export); mods (`mods/<name>/`, toggled in settings); `check`, `test`, `locale` and asset library commands |
 | Shipping | Windows executable, single-file packed games, Web (wasm) bundles, headless mode for tests/CI |
 
 ## Build
@@ -66,6 +67,11 @@ fetched by `zig build`.
 | `zig build web-check -Dtarget=wasm32-emscripten` | verify Lua error handling inside wasm |
 | `moon2d new <dir> [blank\|platformer\|rpg]` | create a game from a template (no main.lua) |
 | `moon2d gen <scene\|entity\|system\|ui\|data\|level> <name> [--game dir]` | add a skeleton file |
+| `moon2d assets search <words> [--category c]` / `moon2d assets add <id...> [--game dir]` | find and add assets from the moon asset library (checked by sha256; animated strips get an animation spec; credits recorded) |
+| `moon2d check <game>` | check data tables, prefabs, scenes, levels, asset references and translations (exit 1 on errors) |
+| `moon2d test <game>` | run the game's `tests/*.lua` and replay `tests/replays/*.rec` |
+| `moon2d locale <game> export\|import [file.csv]` | all translations as one CSV (keys used in code included) and back |
+| `zig build release -Dgame=<dir>` | `zig-out/release/<game>/`: a single-file Windows exe (no console, ReleaseFast) and the web bundle |
 
 The web build needs the Emscripten SDK once (≈1 GB, kept inside `zig-pkg/`):
 `cd zig-pkg/N-V-__8AAJl1DwBezhYo_VE6f53mPVm00R-Fk28NPW7P14EQ && python emsdk.py install 4.0.9 && python emsdk.py activate 4.0.9`.

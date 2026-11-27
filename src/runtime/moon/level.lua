@@ -157,7 +157,9 @@ function M.load(world, src, opts)
   if not path then error("level: cannot find '" .. tostring(src) .. "' (levels/" .. tostring(src) .. ".ldtk|.tmj|.lua)", 2) end
   if path:match("%.lua$") then
     local chunk = assert(load(assert(moon.fs.read(path)), "@" .. path, "t", {}))
-    return load_lua(world, chunk(), opts)
+    local lv = load_lua(world, chunk(), opts)
+    lv.path = path
+    return lv
   end
   return load_map(world, path, opts)
 end

@@ -62,6 +62,9 @@ function M.begin()
   st.fresh = tick ~= st.last_tick
   st.last_tick = tick
   st.mx, st.my = moon.input.mouse()
+  -- widgets drawn under a scale (g.scale) set M.transform = { x =, y =, s = } to match the mouse
+  local tf = M.transform
+  if tf then st.mx, st.my = (st.mx - (tf.x or 0)) / tf.s, (st.my - (tf.y or 0)) / tf.s end
   st.down = moon.input.mouse_down("left")
   st.pressed = st.fresh and moon.input.mouse_pressed("left")
   st.released = st.fresh and moon.input.mouse_released("left")
@@ -201,6 +204,7 @@ function M.end_panel()
   local c = table.remove(st.stack)
   if not c then return end
   local h = (c.cy - c.py) + c.pad - th().spacing
+  st.panel_h = st.panel_h or {}
   st.panel_h[c.key] = c.ph or h
   return h
 end

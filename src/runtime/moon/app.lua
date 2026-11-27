@@ -22,6 +22,7 @@
 --     camera = { follow = "player", zoom = 1, lookahead = 0.2 },  -- self.camera, bounded by the level
 --     music = "music.forest", background = 0x1d2b53ff,
 --     state = { score = 0 },            -- copied into self.state (saved with the game)
+--     -- self.timer: timers/scripts for this visit (self.timer:after(2, fn), self.timer:script(fn))
 --     load = function(self, args) end,  -- after the world and level are ready
 --     update = function(self, dt) end,  -- before the world updates
 --     draw = function(self) end,        -- world space, after the entities
@@ -159,6 +160,8 @@ local function setup(inst)
   local def = inst.def
   local args = inst.args
   local restore = args._restore
+  -- timers and scripts that live as long as this visit (moon.scene updates them)
+  inst.timer = inst._scene.timer
   if def.world then
     inst.world = moon.world.new(type(def.world) == "table" and def.world or {})
   end
@@ -196,6 +199,14 @@ end
 
 local function update(inst, dt)
   local def = inst.def
+  local editor = package.loaded["moon.editor"]
+  if editor and editor.open and inst.world then
+    if editor.frozen() then
+      if inst.camera then inst.camera:update(dt) end
+      return
+    end
+    dt = dt * editor.time_scale()
+  end
   local feel = package.loaded["moon.feel"]
   local wdt = feel and feel.dt(dt) or dt
   local pausable = def.pausable
@@ -245,6 +256,8 @@ local function draw(inst, alpha)
   local effects = package.loaded["moon.effects"]
   if effects and inst.world then effects.draw() end
   if def.draw then def.draw(inst) end
+  local editor = package.loaded["moon.editor"]
+  if editor and inst.world then editor.draw_world() end
   if feel then
     feel.draw_ghosts()
     feel.draw_popups()
@@ -463,9 +476,10 @@ end
 
 ---Read the game folder and start. moon.boot calls this when there is no main.lua, or when
 ---conf.app = true (main.lua then only adds glue).
-function M.boot()
+---Read the folders (assets index, components, prefabs, systems, data, locales, theme) without
+---starting any scene: what boot() does first, and what `moon2d test` gives a game's tests.
+function M.load()
   M.conf = moon.conf or {}
-  M.running = true
   moon.assets.scan()
   load_components()
   load_prefabs()
@@ -473,6 +487,11 @@ function M.boot()
   load_data()
   load_locales()
   load_theme()
+end
+
+function M.boot()
+  M.load()
+  M.running = true
   moon.controls.defaults(M.conf.controls)
   apply_settings()
   moon.save.version = M.conf.save_version or moon.save.version
@@ -528,6 +547,8 @@ function M.update(dt)
     for _, a in ipairs(moon.input.actions()) do moon.input.consume(a) end
   end
   moon.hud.update(dt)
+  local editor = package.loaded["moon.editor"]
+  if editor then editor.update() end
 end
 
 function M.frame()
@@ -549,6 +570,8 @@ function M.overlay()
     -- messages belong to the game scene: modal screens above it cover them
     if i == first then moon.hud.draw_messages() end
   end
+  local editor = package.loaded["moon.editor"]
+  if editor then editor.ui() end
   g.ui_end()
 end
 

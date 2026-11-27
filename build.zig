@@ -124,6 +124,13 @@ pub fn build(b: *std.Build) !void {
     const rpg_test = b.addRunArtifact(exe);
     rpg_test.addArgs(&.{ "src/templates/rpg", "--mount", "tests/rpg_driver", "--headless", "--frames", "4000", "--save-dir", ".moon-test-save/rpg", "--", "play" });
     test_step.dependOn(&rpg_test.step);
+    // moon2d check / moon2d test on the rpg template (its tests/ and tests/replays/)
+    const check_rpg = b.addRunArtifact(exe);
+    check_rpg.addArgs(&.{ "check", "src/templates/rpg" });
+    test_step.dependOn(&check_rpg.step);
+    const test_rpg = b.addRunArtifact(exe);
+    test_rpg.addArgs(&.{ "test", "src/templates/rpg" });
+    test_step.dependOn(&test_rpg.step);
     // the `moon2d new` templates are runnable games themselves
     for ([_][]const u8{ "src/templates/blank", "src/templates/platformer", "src/templates/rpg" }) |tpl| {
         const run_tpl = b.addRunArtifact(exe);
@@ -136,12 +143,26 @@ pub fn build(b: *std.Build) !void {
     types_cmd.addArgs(&.{ "--gen-types", "docs" });
     b.step("docs", "Generate docs/moon.d.lua and docs/API.md").dependOn(&types_cmd.step);
 
+    const pack_name = b.option([]const u8, "pack-name", "File name of the packed executable (default game.exe)") orelse "game.exe";
     const pack_cmd = b.addRunArtifact(exe);
     pack_cmd.addArgs(&.{ "--pack", game_dir });
     const packed_exe = pack_cmd.addOutputFileArg("game.exe");
     pack_cmd.expectExitCode(0); // the tool logs progress to stderr; only the exit code matters
-    const install_packed = b.addInstallBinFile(packed_exe, "game.exe");
+    const install_packed = b.addInstallBinFile(packed_exe, pack_name);
     b.step("pack", "Fuse -Dgame=<dir> into a standalone zig-out/bin/game.exe").dependOn(&install_packed.step);
+
+    // release: zig-out/release/<game>/ with bin/<game>.exe (packed, no console, ReleaseFast) and
+    // web/<game>/ (ReleaseSmall; -Drelease-web=false skips it when the Emscripten SDK is missing)
+    const game_name = std.fs.path.basename(game_dir);
+    const out_dir = b.fmt("zig-out/release/{s}", .{game_name});
+    const rel_win = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "pack", b.fmt("-Dgame={s}", .{game_dir}), "-Dgui=true", "-Doptimize=ReleaseFast", b.fmt("-Dpack-name={s}.exe", .{game_name}), "-p", out_dir });
+    const release_step = b.step("release", "Build -Dgame=<dir> for shipping: zig-out/release/<game>/{bin,web}");
+    release_step.dependOn(&rel_win.step);
+    if (b.option(bool, "release-web", "Include the web bundle in `release` (default true)") orelse true) {
+        const rel_web = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "web", "-Dtarget=wasm32-emscripten", b.fmt("-Dgame={s}", .{game_dir}), "-Doptimize=ReleaseSmall", "-p", out_dir });
+        rel_web.step.dependOn(&rel_win.step);
+        release_step.dependOn(&rel_web.step);
+    }
 }
 
 fn buildWeb(

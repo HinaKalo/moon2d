@@ -50,8 +50,9 @@ function moon.sys.tick() end
 ---@return integer
 function moon.sys.fps() end
 
----Quit after the current frame.
-function moon.sys.quit() end
+---Quit after the current frame (with a process exit code, for tools and tests).
+---@param code? integer
+function moon.sys.quit(code) end
 
 ---Reload all Lua code after the current frame (like a hot reload).
 function moon.sys.reload() end
@@ -142,6 +143,11 @@ function moon.gfx.image(path, opts) end
 ---@param rgba? string|fun(x: integer, y: integer): color
 ---@return moon.Image
 function moon.gfx.new_image(w, h, rgba) end
+
+---Load an .aseprite/.ase file directly: visible layers composited into a sprite sheet image, frame rectangles and durations (seconds), tags (1-based frames; direction forward|reverse|pingpong|pingpong_reverse) and slices (first key; 9-slice center and pivot).
+---@param path string
+---@return {image: moon.Image, width: integer, height: integer, frames: {x: integer, y: integer, w: integer, h: integer, duration: number}[], tags: {name: string, from: integer, to: integer, direction: string, ['repeat']: integer}[], slices: {name: string, x: integer, y: integer, w: integer, h: integer, center?: integer[], pivot?: integer[]}[]}
+function moon.gfx.aseprite(path) end
 
 ---Create an off-screen render target.
 ---@param w integer
@@ -390,7 +396,7 @@ function moon.gfx.set_post(...) end
 ---@param letterbox? color
 function moon.gfx.set_clear_color(c, letterbox) end
 
----Save the current frame as PNG into the save directory: the virtual-resolution canvas, or the canvas scaled to the window (text included) with conf.hires_text.
+---Save the frame as shown (canvas, hi-res text, ui layer, overlays), cropped to the game area, as PNG into the save directory.
 ---@param path string
 ---@return boolean
 function moon.gfx.screenshot(path) end
@@ -938,6 +944,17 @@ function moon.fs.read_raw(name) end
 ---Absolute path of the save directory.
 ---@return string?
 function moon.fs.save_dir() end
+
+---Development tools: write a file into the game folder (not for packed games or the web).
+---@param path string
+---@param data string
+---@return boolean, string?
+function moon.fs.write_game(path, data) end
+
+---Mount a sub-folder of the game folder over the game (mods): its files win from now on.
+---@param path string
+---@return boolean, string?
+function moon.fs.mount(path) end
 
 ---@class moon.json
 moon.json = {}
@@ -1577,61 +1594,65 @@ function moon.http.pending() end
 -- Lua runtime modules (sources exported to ./runtime for LuaLS)
 moon.bt = require("moon.bt")
 moon.ui = require("moon.ui")
-moon.ecs = require("moon.ecs")
 moon.app = require("moon.app")
-moon.kit = require("moon.kit")
 moon.bgm = require("moon.bgm")
-moon.hud = require("moon.hud")
 moon.vec = require("moon.vec")
+moon.ecs = require("moon.ecs")
+moon.kit = require("moon.kit")
+moon.hud = require("moon.hud")
 moon.fsm = require("moon.fsm")
-moon.save = require("moon.save")
-moon.undo = require("moon.undo")
-moon.data = require("moon.data")
-moon.util = require("moon.util")
-moon.anim = require("moon.anim")
-moon.feel = require("moon.feel")
 moon.grid = require("moon.grid")
-moon.test = require("moon.test")
+moon.anim = require("moon.anim")
 moon.post = require("moon.post")
-moon.debug = require("moon.debug")
-moon.tween = require("moon.tween")
-moon.level = require("moon.level")
-moon.class = require("moon.class")
-moon.timer = require("moon.timer")
+moon.prof = require("moon.prof")
+moon.save = require("moon.save")
+moon.feel = require("moon.feel")
+moon.data = require("moon.data")
+moon.test = require("moon.test")
+moon.util = require("moon.util")
+moon.undo = require("moon.undo")
 moon.world = require("moon.world")
+moon.level = require("moon.level")
+moon.event = require("moon.event")
+moon.tween = require("moon.tween")
+moon.tools = require("moon.tools")
+moon.timer = require("moon.timer")
+moon.debug = require("moon.debug")
 moon.story = require("moon.story")
 moon.scene = require("moon.scene")
-moon.event = require("moon.event")
+moon.class = require("moon.class")
 moon.prefs = require("moon.prefs")
-moon.locale = require("moon.locale")
-moon.kit.td = require("moon.kit.td")
-moon.assets = require("moon.assets")
-moon.camera = require("moon.camera")
+moon.editor = require("moon.editor")
 moon.kit.ai = require("moon.kit.ai")
 moon.action = require("moon.action")
-moon.effects = require("moon.effects")
-moon.inspect = require("moon.inspect")
+moon.camera = require("moon.camera")
+moon.assets = require("moon.assets")
+moon.locale = require("moon.locale")
+moon.kit.td = require("moon.kit.td")
+moon.luadata = require("moon.luadata")
 moon.screens = require("moon.screens")
-moon.kit.dice = require("moon.kit.dice")
-moon.kit.shop = require("moon.kit.shop")
-moon.kit.loot = require("moon.kit.loot")
-moon.dialogue = require("moon.dialogue")
+moon.inspect = require("moon.inspect")
+moon.effects = require("moon.effects")
 moon.cutscene = require("moon.cutscene")
+moon.kit.shop = require("moon.kit.shop")
 moon.controls = require("moon.controls")
+moon.kit.loot = require("moon.kit.loot")
+moon.kit.dice = require("moon.kit.dice")
+moon.dialogue = require("moon.dialogue")
 moon.kit.turns = require("moon.kit.turns")
 moon.kit.waves = require("moon.kit.waves")
-moon.kit.cards = require("moon.kit.cards")
 moon.kit.stats = require("moon.kit.stats")
-moon.kit.status = require("moon.kit.status")
+moon.kit.cards = require("moon.kit.cards")
 moon.kit.wallet = require("moon.kit.wallet")
-moon.platformer = require("moon.platformer")
-moon.kit.combat = require("moon.kit.combat")
 moon.kit.quests = require("moon.kit.quests")
+moon.platformer = require("moon.platformer")
+moon.kit.status = require("moon.kit.status")
 moon.kit.ledger = require("moon.kit.ledger")
+moon.kit.combat = require("moon.kit.combat")
 moon.kit.tactics = require("moon.kit.tactics")
-moon.kit.crafting = require("moon.kit.crafting")
 moon.kit.progress = require("moon.kit.progress")
-moon.kit.equipment = require("moon.kit.equipment")
-moon.kit.abilities = require("moon.kit.abilities")
+moon.kit.crafting = require("moon.kit.crafting")
 moon.kit.inventory = require("moon.kit.inventory")
+moon.kit.abilities = require("moon.kit.abilities")
+moon.kit.equipment = require("moon.kit.equipment")
 moon.kit.checkpoint = require("moon.kit.checkpoint")

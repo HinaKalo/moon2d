@@ -46,7 +46,7 @@ pub const lua_docs = .{
     .frame = .{ "", "integer", "Rendered frame counter." },
     .tick = .{ "", "integer", "Fixed tick counter." },
     .fps = .{ "", "integer", "Frames per second." },
-    .quit = .{ "", "", "Quit after the current frame." },
+    .quit = .{ "code?: integer", "", "Quit after the current frame (with a process exit code, for tools and tests)." },
     .reload = .{ "", "", "Reload all Lua code after the current frame (like a hot reload)." },
     .platform = .{ "", "'windows'|'linux'|'macos'|'web'", "Platform name." },
     .args = .{ "", "string[]", "Extra command-line arguments passed to the game." },
@@ -89,7 +89,8 @@ fn fps() i32 {
     if (!engine.canDraw()) return 0;
     return rl.getFPS();
 }
-fn quit() void {
+fn quit(code: ?i64) void {
+    if (code) |cd| engine.exit_code_request = @intCast(std.math.clamp(cd, 0, 255));
     engine.quit_requested = true;
 }
 fn reload() void {

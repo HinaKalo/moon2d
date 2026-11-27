@@ -132,6 +132,10 @@ fn startLua(first: bool) !void {
     c.lua_setfield(l, -2, "seed");
     c.lua_pushboolean(l, @intFromBool(engine.conf.debug and !engine.headless));
     c.lua_setfield(l, -2, "debug_enabled");
+    if (engine.run_opts.tool) |t| {
+        bind.pushStr(l, t);
+        c.lua_setfield(l, -2, "_tool");
+    }
     if (saved_state) |s| {
         bind.pushStr(l, s);
         c.lua_setfield(l, -2, "_saved_state");
@@ -198,7 +202,7 @@ fn call(name: [:0]const u8, args: []const f64) void {
 // ---------------------------------------------------------------- frame
 fn reloadsGame(path: []const u8) bool {
     const ext = std.fs.path.extension(path);
-    for ([_][]const u8{ ".lua", ".json", ".ldtk", ".tmj", ".tmx", ".csv", ".tsv" }) |e| {
+    for ([_][]const u8{ ".lua", ".json", ".ldtk", ".tmj", ".tmx", ".csv", ".tsv", ".aseprite", ".ase" }) |e| {
         if (std.ascii.eqlIgnoreCase(ext, e)) return true;
     }
     return false;
@@ -364,6 +368,7 @@ pub fn run() u8 {
             input.shutdown();
             return 1;
         };
+        if (engine.run_opts.args.len == 0) engine.run_opts.args = input.replay_args;
     }
 
     startLua(true) catch {
@@ -382,7 +387,7 @@ pub fn run() u8 {
     }
     while (!engine.quit_requested) frameStep();
     shutdown();
-    return exit_code;
+    return @max(exit_code, engine.exit_code_request);
 }
 
 fn shutdown() void {

@@ -4,4 +4,5 @@ zig-pkg/
 out/
 docs/runtime/
 *.rec
+!**/tests/replays/*.rec
 .moon-test-save/
