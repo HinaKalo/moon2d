@@ -93,6 +93,7 @@ local function resolve(name, seen)
       end
     end
   end
+  tags[name] = true -- a prefab's name (and, through extends, its ancestors' names) works as a tag
   methods.__index = function(e, k)
     local m = methods[k]
     if m ~= nil then return m end

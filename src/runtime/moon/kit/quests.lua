@@ -2,7 +2,7 @@
 --
 --   data/quests.lua:
 --     return { slimes = { title = "Slime trouble", desc = "The mayor wants 5 slimes gone.",
---                         objectives = { { kind = "kill", target = "slime", n = 5, text = "Defeat slimes" },
+--                         objectives = { { kind = "kill", target = "slime", n = 5, text = "Defeat slimes" },  -- or text_key (moon.locale)
 --                                        { kind = "talk", target = "mayor", text = "Report to the mayor" } },
 --                         ordered = true,                   -- objectives one after another
 --                         rewards = { gold = 50, xp = 100, items = { potion = 2 } }, next = "cave" } }
@@ -114,7 +114,8 @@ function M.progress(log, id)
   for i, o in ipairs(d.objectives or {}) do
     local have, need = q and q.counts[i] or 0, o.n or 1
     local done = have >= need
-    rows[#rows + 1] = { text = o.text or (o.kind .. " " .. tostring(o.target or "")), have = have, need = need, done = done, current = not blocked and not done }
+    local text = (o.text_key and moon.locale.t(o.text_key)) or o.text or (o.kind .. " " .. tostring(o.target or ""))
+    rows[#rows + 1] = { text = text, have = have, need = need, done = done, current = not blocked and not done }
     if d.ordered and not done then blocked = true end
   end
   return rows

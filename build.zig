@@ -163,6 +163,14 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&lua_tests.step);
     test_step.dependOn(&determinism.step);
     test_step.dependOn(&app_test.step);
+    // the flagship example end to end: quests, fights, rewards, save/load (tests/lantern_driver)
+    const lantern_test = b.addRunArtifact(exe);
+    lantern_test.addArgs(&.{ "examples/topdown_rpg", "--mount", "tests/lantern_driver", "--headless", "--frames", "6000", "--save-dir", ".moon-test-save/lantern", "--", "play" });
+    test_step.dependOn(&lantern_test.step);
+    // ...and its online co-op: two bots fight together in the authoritative server room
+    const lantern_coop = b.addRunArtifact(exe);
+    lantern_coop.addArgs(&.{ "serve", "examples/topdown_rpg", "--mount", "tests/lantern_coop", "--port", "7795", "--bots", "2", "--bot-frames", "6000", "--save-dir", ".moon-test-save/lantern-server" });
+    test_step.dependOn(&lantern_coop.step);
     // moon.kit end to end: the rpg template driven by tests/rpg_driver
     const rpg_test = b.addRunArtifact(exe);
     rpg_test.addArgs(&.{ "src/templates/rpg", "--mount", "tests/rpg_driver", "--headless", "--frames", "4000", "--save-dir", ".moon-test-save/rpg", "--", "play" });
@@ -175,6 +183,13 @@ pub fn build(b: *std.Build) !void {
     const rollback_test = b.addRunArtifact(exe);
     rollback_test.addArgs(&.{ "serve", "tests/net_rollback", "--port", "7792", "--bots", "2", "--bot-frames", "2400", "--net-sim", "30,15,0" });
     test_step.dependOn(&rollback_test.step);
+    // examples/arena: its simulation tests, then two bots play a rollback match over real sockets
+    const arena_tests = b.addRunArtifact(exe);
+    arena_tests.addArgs(&.{ "test", "examples/arena" });
+    test_step.dependOn(&arena_tests.step);
+    const arena_online = b.addRunArtifact(exe);
+    arena_online.addArgs(&.{ "serve", "examples/arena", "--port", "7794", "--bots", "2", "--bot-frames", "4000", "--net-sim", "30,10,0", "--save-dir", ".moon-test-save/arena-server" });
+    test_step.dependOn(&arena_online.step);
     // backend services over real HTTP: a bot walks through moon.online (accounts, saves with a
     // conflict, leaderboards, achievements, config, telemetry, custom routes, offline queue, update)
     const online_manifest = b.addRunArtifact(exe);
@@ -191,11 +206,20 @@ pub fn build(b: *std.Build) !void {
     test_rpg.addArgs(&.{ "test", "src/templates/rpg" });
     test_step.dependOn(&test_rpg.step);
     // the `moon2d new` templates are runnable games themselves
-    for ([_][]const u8{ "src/templates/blank", "src/templates/platformer", "src/templates/rpg" }) |tpl| {
+    // (each starts in its first gameplay scene)
+    const tpl_runs = [_][2][]const u8{
+        .{ "blank", "play" },  .{ "platformer", "play" }, .{ "rpg", "play" },          .{ "topdown", "play" },
+        .{ "action", "play" }, .{ "shmup", "play" },      .{ "td", "play" },           .{ "turn_battle", "battle" },
+        .{ "vn", "story" },    .{ "arena-online", "lobby" },
+    };
+    for (tpl_runs) |tpl| {
         const run_tpl = b.addRunArtifact(exe);
-        run_tpl.addArgs(&.{ tpl, "--headless", "--frames", "120", "--save-dir", ".moon-test-save/templates", "--", "play" });
+        run_tpl.addArgs(&.{ b.fmt("src/templates/{s}", .{tpl[0]}), "--headless", "--frames", "300", "--save-dir", ".moon-test-save/templates", "--", tpl[1] });
         test_step.dependOn(&run_tpl.step);
     }
+    const tpl_arena_tests = b.addRunArtifact(exe);
+    tpl_arena_tests.addArgs(&.{ "test", "src/templates/arena-online" });
+    test_step.dependOn(&tpl_arena_tests.step);
 
     // ---------------------------------------------------------------- tooling
     const types_cmd = b.addRunArtifact(exe);

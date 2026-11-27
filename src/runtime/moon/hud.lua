@@ -304,7 +304,7 @@ function M.quests(log, x, y, opts)
   local d = q.def(id)
   local _, lh = g.text_size("Ag", nil, M.style.size)
   g.set_color(0xffcd75ff)
-  g.print(d.title or id, x, y, { size = M.style.size, outline = M.style.outline })
+  g.print((d.title_key and moon.locale.t(d.title_key)) or d.title or id, x, y, { size = M.style.size, outline = M.style.outline })
   local cy = y + lh + 2
   for _, row in ipairs(q.progress(log, id)) do
     g.set_color(row.done and 0x94b0c2ff or (row.current and M.style.text or 0x566c86ff))

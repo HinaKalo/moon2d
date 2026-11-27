@@ -25,6 +25,7 @@
 --     -- self.timer: timers/scripts for this visit (self.timer:after(2, fn), self.timer:script(fn))
 --     load = function(self, args) end,  -- after the world and level are ready
 --     update = function(self, dt) end,  -- before the world updates
+--     late_update = function(self, dt) end,  -- after it (hit checks between moved entities)
 --     draw = function(self) end,        -- world space, after the entities
 --     hud = function(self) end,         -- screen space, after the world
 --     ui = function(self) end,          -- ui layer: above everything, sharp text
@@ -157,6 +158,7 @@ end
 local function shake_scale() return moon.prefs.get("access.shake", 1) end
 
 local function setup(inst)
+  if M.pending_go and M.pending_go.inst == inst then M.pending_go = nil end
   local def = inst.def
   local args = inst.args
   local restore = args._restore
@@ -218,6 +220,7 @@ local function update(inst, dt)
   end
   if def.update then def.update(inst, wdt) end
   if inst.world and not (feel and feel.world_frozen()) then inst.world:update(wdt) end
+  if def.late_update then def.late_update(inst, wdt) end
   local effects = package.loaded["moon.effects"]
   if effects and inst.world then effects.update(wdt) end
   local cam = inst.camera
@@ -317,10 +320,15 @@ function M.swallow_input() M.swallow = 2 end
 
 ---Replace everything with scene `name` (args reach load(self, args)). opts.transition: "fade" (default),
 ---"wipe", "circle", "none".
+---Calling it again for the same scene while its transition runs does nothing (the old scene keeps
+---updating during the fade, so "if dead then go('gameover')" in update is fine).
 function M.go(name, args, opts)
   opts = opts or {}
+  local pending = M.pending_go
+  if pending and pending.name == name and moon.scene.transitioning() then return pending.inst end
   while moon.scene.depth() > 1 do moon.scene.pop() end
   local inst = instantiate(name, args)
+  M.pending_go = { name = name, inst = inst }
   moon.scene.switch(adapter(inst), { transition = opts.transition or M.conf.transition or "fade", duration = opts.duration })
   return inst
 end

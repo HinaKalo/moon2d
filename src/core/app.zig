@@ -459,6 +459,7 @@ fn runBots() void {
         defer argv.deinit(a);
         argv.appendSlice(a, &.{ self_exe, opts.game_path, "--headless", "--realtime", "--frames", frames, "--save-dir", ".moon-test-save/bots" }) catch {};
         if (opts.install_dir) |d| argv.appendSlice(a, &.{ "--install-dir", d }) catch {};
+        for (opts.mounts) |m| argv.appendSlice(a, &.{ "--mount", m }) catch {};
         argv.appendSlice(a, &.{ "--", port, name }) catch {};
         children[i] = std.process.spawn(io, .{ .argv = argv.items }) catch |e| blk: {
             log.err("bot {d}: cannot start: {s}", .{ i + 1, @errorName(e) });

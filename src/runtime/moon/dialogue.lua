@@ -35,8 +35,15 @@ Runner.__index = Runner
 local function new(graph, opts)
   if type(graph) == "string" then graph = moon.json.read(graph) end
   opts = opts or {}
+  -- without a shared moon.story, the runner keeps its own: conditions ("trust >= 3") and actions
+  -- ({"inc", "trust", 1}) work on opts.vars, and save() includes it
+  local story, own = opts.story, false
+  if not story then
+    story, own = require("moon.story").new(), true
+    for k, v in pairs(opts.vars or {}) do story:set(k, v) end
+  end
   return setmetatable({
-    graph = graph, story = opts.story, vars = opts.vars or {},
+    graph = graph, story = story, own_story = own, vars = own and story.vars or (opts.vars or {}),
     hooks = opts.hooks or {}, node_id = nil, done = true, visited = {},
     on_line = opts.on_line, on_end = opts.on_end, fields = opts.fields or {},
   }, Runner)
@@ -126,12 +133,17 @@ end
 
 ---Plain data to resume this conversation later (current node, visit counts, vars).
 function Runner:save()
-  return { node = self.node_id, done = self.done, visited = moon.pack.copy(self.visited), vars = moon.pack.copy(self.vars) }
+  return { node = self.node_id, done = self.done, visited = moon.pack.copy(self.visited), vars = moon.pack.copy(self.vars),
+           story = self.own_story and moon.pack.copy(self.story:serialize()) or nil }
 end
 
 ---Resume from save(): back at the same line; node actions do not run again, field handlers do.
 function Runner:load(data)
   self.visited = data.visited or {}
+  if self.own_story and data.story then
+    self.story:deserialize(data.story)
+    self.vars = self.story.vars
+  end
   for k, v in pairs(data.vars or {}) do self.vars[k] = v end
   if data.done or not data.node or not self.graph[data.node] then
     self.node_id, self.done = nil, true

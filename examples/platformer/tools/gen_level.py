@@ -8,7 +8,7 @@ The level is also editable in LDtk afterwards (open level.ldtk).
 import json, os, random, struct, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.dirname(HERE)
+OUT = os.path.join(os.path.dirname(HERE), "levels")
 T = 16
 
 # ----------------------------------------------------------------------------- tileset

@@ -120,6 +120,37 @@ thread-local, and the shared parts (log ring, file watching, the string arena) a
 Lua VMs can run on several threads (server rooms); `src/lua/vm_threads_test.zig` checks that 64 VMs on
 8 threads compute what one VM computes.
 
+## Networking and the server
+
+`src/modules/net.zig` is the transport:
+- Desktop WebSocket clients have their own handshake and framing over `std.Io.net`, with one
+  thread per connection.
+- Server peers use `std.http.Server` on threads started by an accept thread.
+- On the web, the browser's WebSocket is used (`moon_lib.js`).
+- Loopback connections live entirely in memory.
+
+Every Lua VM has an inbox:
+- Threads push events into it with the time they should be delivered (network simulation).
+- `moon.net.poll()` takes the due events at the start of a tick.
+- Only the owning VM sends on a connection, and it frees closed connections.
+
+`moon2d serve` (`app.zig`) ticks the main VM in real time:
+- `moon.server` (Lua) runs the lobby there.
+- `net.room_start` runs `runRoom` on a new thread: a fresh VM that boots with `moon._room` set and
+  hosts `server/rooms/<kind>.lua` through `moon.netplay`.
+- Moving a peer to a room means changing the owner of its connection.
+
+Plain HTTP on the same port works like this:
+- The request is copied into an `http` event for the main VM, where `moon.backend` routes it.
+- The peer thread waits for `moon.net.respond`.
+- Static mounts are served natively, without Lua.
+
+`zig build server` compiles the same `main.zig` without the raylib C library:
+- `src/server/raylib_stub.zig` is generated from raylib-zig's extern declarations by
+  `src/server/gen_raylib_stub.py`.
+- It exports every raylib function as a no-op that returns zeroes.
+- Headless code paths never notice.
+
 ## The app layer
 
 `src/runtime/moon/boot.lua` loads conf.lua into `moon.conf`, then requires main.lua if there is one;

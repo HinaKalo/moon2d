@@ -149,6 +149,11 @@ M.title = {
     end
     local items = { { t("start"), function() app.new_game() end } }
     if app.can_continue() then table.insert(items, 1, { t("continue"), function() app.continue_game() end }) end
+    -- conf.menu = { { text = "Co-op", text_key = "menu.coop", scene = "coop", args = {...} }, ... }
+    for _, m in ipairs(conf.menu or {}) do
+      local label = (m.text_key and moon.locale.t(m.text_key)) or m.text or m.scene
+      items[#items + 1] = { label, function() app.go(m.scene, m.args) end }
+    end
     items[#items + 1] = { t("settings"), function() app.push("settings") end }
     if not moon.web then items[#items + 1] = { t("quit"), function() moon.sys.quit() end } end
     menu(self, items, { y = math.max(below + 6, math.floor(sh * 0.45)) })

@@ -258,6 +258,8 @@ pub fn main(init: std.process.Init) u8 {
         }
     }
     opts.game_path = game_path.?;
+    opts.mounts = mounts.items;
+    engine.run_opts.mounts = mounts.items;
     for (mounts.items) |dir| {
         engine.vfs.mountDir(dir) catch |e| {
             log.err("cannot mount '{s}': {s}", .{ dir, @errorName(e) });

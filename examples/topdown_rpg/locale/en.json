@@ -1,0 +1,52 @@
+{
+  "ui": {
+    "coop": "Co-op (online)",
+    "hint": "WASD move  E talk  J attack  Q potion  Esc menu",
+    "night": "Night falls. Slimes wander the fields.",
+    "day": "Morning.",
+    "gold": "Gold {n}",
+    "potion": "+15 HP",
+    "no_potion": "No potions.",
+    "lantern": "The lantern lights your way.",
+    "saved_cloud": "Progress saved to the cloud.",
+    "coop_wait": "Waiting for a friend...  room {code}",
+    "coop_hint": "WASD move  J attack  Esc leave",
+    "coop_score": "Slimes cleared: {n}",
+    "rescue_time": "Rescue time: {t} s"
+  },
+  "quest": {
+    "none": "Talk to the villagers.",
+    "cat": "Find Mira's cat (it likes the old well).",
+    "return": "Bring the cat back to Mira.",
+    "done": "Quest complete! The village thanks you."
+  },
+  "field": {
+    "title": "Night watch",
+    "kill": "Defeat slimes in the east field",
+    "report": "Report to the elder"
+  },
+  "mira": {
+    "hello": "Have you seen my cat? It wandered off at dusk.",
+    "accept": "I'll look for it.",
+    "decline": "Not now.",
+    "thanks": "Oh, please hurry! It's afraid of the dark.",
+    "waiting": "Any sign of my cat?",
+    "reward": "You found her! Take this lantern, {name}.",
+    "after": "The cat hasn't left my side since."
+  },
+  "cat": {
+    "found": "Meow. (The cat follows you.)",
+    "idle": "Meow?"
+  },
+  "elder": {
+    "hello": "Welcome to Lantern Village. Nights are long here.",
+    "night": "Stay near the lanterns after dark.",
+    "hero": "Mira told me what you did. You are welcome here, {name}.",
+    "watch": "Slimes creep out of the east field at night. Could you thin them out?",
+    "watch_yes": "I'll keep watch.",
+    "watch_no": "Maybe later.",
+    "watch_go": "Three should do. Mind their lunges.",
+    "watch_wait": "The field is still crawling with them.",
+    "watch_done": "Quiet at last. Here, for your trouble."
+  }
+}

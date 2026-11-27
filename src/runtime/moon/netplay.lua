@@ -290,15 +290,19 @@ function Session:stats()
 end
 
 ---A small network overlay (call from a scene's ui or hud): state, ping, bandwidth, prediction.
-function Session:draw_stats(anchor)
+---opts: dy (offset), verbose (prediction details). Compact by default: "42 ms  1.2/0.8 kB/s".
+function Session:draw_stats(anchor, opts)
+  opts = opts or {}
   local s = self:stats()
-  local text = ("%s  %d ms  in %.1f kB/s  out %.1f kB/s"):format(s.state, s.rtt, s.kb_in, s.kb_out)
+  local text = ("%d ms  %.1f/%.1f kB/s"):format(s.rtt, s.kb_in, s.kb_out)
+  if self.state ~= "joined" then text = self.state .. "  " .. text end
   if self.rollback then
-    text = text .. ("  rollbacks %d  behind %d"):format(s.rollbacks, s.lag)
-  else
+    text = text .. ("  rb %d"):format(s.rollbacks)
+    if opts.verbose then text = text .. ("  behind %d"):format(s.lag) end
+  elseif opts.verbose then
     text = text .. ("  unacked %d  ents %d"):format(s.pending, s.entities)
   end
-  moon.hud.text(text, anchor or "top-right", { size = 10 })
+  moon.hud.text(text, anchor or "top-right", { size = 10, dy = opts.dy, color = opts.color or 0x94b0c2ff })
 end
 
 -- authoritative mirror ----------------------------------------------------------------------------

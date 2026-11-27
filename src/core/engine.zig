@@ -101,6 +101,8 @@ pub const RunOptions = struct {
     /// the server when they have all exited, and fail if any of them failed
     bots: u32 = 0,
     bot_frames: u64 = 3600,
+    /// --mount folders (bots started by `serve --bots` mount them too)
+    mounts: []const []const u8 = &.{},
     /// --net-sim latency,jitter,loss: every connection's incoming events are delayed by latency
     /// +- jitter milliseconds; loss (percent) drops unreliable messages
     net_sim: ?[3]f64 = null,
