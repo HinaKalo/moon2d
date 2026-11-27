@@ -96,6 +96,15 @@ local function start_game(reloading)
 end
 
 function moon._load()
+  -- moon2d serve: the lobby runs in the main VM, rooms in their own VMs
+  if moon._serve then
+    require("moon.server").start(moon._serve)
+    return
+  end
+  if moon._room then
+    require("moon.server").room_main(moon._room)
+    return
+  end
   -- moon2d check / locale / test: a tool runs instead of the game
   if moon._tool then
     local problems = require("moon.tools").run(moon._tool, moon.sys.args())

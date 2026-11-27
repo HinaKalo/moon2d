@@ -61,6 +61,7 @@ pub fn build(b: *std.Build) !void {
     const build_opts = b.addOptions();
     build_opts.addOption(bool, "web", is_web);
     build_opts.addOption([]const u8, "version", "0.1.0");
+    build_opts.addOption(bool, "server", false);
 
     const engine_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -77,6 +78,35 @@ pub fn build(b: *std.Build) !void {
     if (is_web) {
         try buildWeb(b, engine_mod, raylib_dep, raylib_artifact, lua_lib, optimize, game_dir);
         return;
+    }
+
+    // ---------------------------------------------------------------- server build
+    // `zig build server [-Dtarget=x86_64-linux-gnu]`: moon2d-server, the same engine without raylib
+    // (src/server/raylib_stub.zig answers every raylib call with zeroes). It runs `serve`, headless
+    // tools and bots; it never opens a window.
+    {
+        const server_opts = b.addOptions();
+        server_opts.addOption(bool, "web", false);
+        server_opts.addOption([]const u8, "version", "0.1.0");
+        server_opts.addOption(bool, "server", true);
+        const server_mod = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        // raylib-zig's Zig sources only (its module would link the raylib C library)
+        const rl_types = b.createModule(.{ .root_source_file = raylib_dep.path("lib/raylib.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        const stub_mod = b.createModule(.{ .root_source_file = b.path("src/server/raylib_stub.zig"), .target = target, .optimize = optimize });
+        stub_mod.addImport("raylib", rl_types);
+        server_mod.addImport("raylib", rl_types);
+        server_mod.addImport("raylib_stub", stub_mod);
+        server_mod.addImport("build_options", server_opts.createModule());
+        server_mod.addIncludePath(lua_dep.path("src"));
+        server_mod.linkLibrary(lua_lib);
+        const server_exe = b.addExecutable(.{ .name = "moon2d-server", .root_module = server_mod });
+        const install_server = b.addInstallArtifact(server_exe, .{});
+        b.step("server", "Build moon2d-server (no raylib; for hosting `serve` on any OS)").dependOn(&install_server.step);
     }
 
     const exe = b.addExecutable(.{ .name = "moon2d", .root_module = engine_mod });
@@ -124,6 +154,14 @@ pub fn build(b: *std.Build) !void {
     const rpg_test = b.addRunArtifact(exe);
     rpg_test.addArgs(&.{ "src/templates/rpg", "--mount", "tests/rpg_driver", "--headless", "--frames", "4000", "--save-dir", ".moon-test-save/rpg", "--", "play" });
     test_step.dependOn(&rpg_test.step);
+    // multiplayer over real sockets: a server (lobby + room VM) and two bot clients (tests/net_game)
+    const net_test = b.addRunArtifact(exe);
+    net_test.addArgs(&.{ "serve", "tests/net_game", "--port", "7791", "--bots", "2", "--bot-frames", "1500", "--net-sim", "60,20,0" });
+    test_step.dependOn(&net_test.step);
+    // rollback over real sockets: two bots simulate, the room compares their state hashes
+    const rollback_test = b.addRunArtifact(exe);
+    rollback_test.addArgs(&.{ "serve", "tests/net_rollback", "--port", "7792", "--bots", "2", "--bot-frames", "2400", "--net-sim", "30,15,0" });
+    test_step.dependOn(&rollback_test.step);
     // moon2d check / moon2d test on the rpg template (its tests/ and tests/replays/)
     const check_rpg = b.addRunArtifact(exe);
     check_rpg.addArgs(&.{ "check", "src/templates/rpg" });
@@ -200,7 +238,7 @@ fn buildWeb(
     });
     try settings.put("EXPORTED_RUNTIME_METHODS", "['ccall','FS','IDBFS']");
     // called from src/web/moon_lib.js
-    try settings.put("EXPORTED_FUNCTIONS", "['_main','_malloc','_free','_moon_http_done']");
+    try settings.put("EXPORTED_FUNCTIONS", "['_main','_malloc','_free','_moon_http_done','_moon_net_event']");
     try settings.put("STACK_SIZE", "1048576");
     // Debug Zig code calls @returnAddress() (allocator bookkeeping), which emscripten only supports
     // with the offset converter.

@@ -1591,6 +1591,85 @@ function moon.http.post(url, body, callback) end
 ---@return integer
 function moon.http.pending() end
 
+---@class moon.net
+moon.net = {}
+
+---Open a WebSocket connection (ws:// or wss:// on the web); an 'open' or 'close' event follows. Returns the connection id.
+---@param url string
+---@param opts? {latency?: number, jitter?: number}
+---@return integer
+function moon.net.connect(url, opts) end
+
+---Server: accept WebSocket peers (path /ws) on a port; their events arrive in this VM's inbox. Desktop only.
+---@param port integer
+---@param opts? {host?: string}
+---@return boolean, string?
+function moon.net.listen(port, opts) end
+
+---Two connected ends inside this process (client, server): listen-server games and tests.
+---@return integer, integer
+function moon.net.loopback() end
+
+---Send a value (moon.pack encoded). Unreliable sends may be dropped by the network simulator.
+---@param conn integer
+---@param value any
+---@param opts? {unreliable?: boolean}
+---@return boolean
+function moon.net.send(conn, value, opts) end
+
+---Close a connection (a 'close' event reaches the other side).
+---@param conn integer
+function moon.net.close(conn) end
+
+---Events delivered to this VM since the last poll (in arrival order).
+---@return {type: 'open'|'message'|'close'|'room', conn: integer, data?: any, reason?: string, from?: integer}[]
+function moon.net.poll() end
+
+---Network simulation (milliseconds; loss 0..1 of unreliable messages) for one connection's incoming events, or the default for new ones with nil.
+---@param conn integer?
+---@param opts {latency?: number, jitter?: number, loss?: number}
+function moon.net.sim(conn, opts) end
+
+---Traffic counters of a connection.
+---@param conn integer
+---@return {bytes_in: integer, bytes_out: integer, msgs_in: integer, msgs_out: integer, open: boolean}?
+function moon.net.stats(conn) end
+
+---Server: route a connection's future events to a room VM (0 = back to the main VM).
+---@param conn integer
+---@param room integer
+---@return boolean
+function moon.net.assign(conn, room) end
+
+---Server: run server/rooms/<kind>.lua in a new Lua VM on its own thread. Returns the room id.
+---@param kind string
+---@param args? any
+---@return integer
+function moon.net.room_start(kind, args) end
+
+---Main VM to room: a 'room' event with the value.
+---@param room integer
+---@param value any
+---@return boolean
+function moon.net.room_send(room, value) end
+
+---Stop a room VM (its thread ends after the current tick).
+---@param room integer
+function moon.net.room_stop(room) end
+
+---This VM's room id (0 in the main VM).
+---@return integer
+function moon.net.room_id() end
+
+---Room to main VM: a 'room' event with `from` = this room's id.
+---@param value any
+---@return boolean
+function moon.net.lobby_send(value) end
+
+---Monotonic time in seconds (for round-trip measurements).
+---@return number
+function moon.net.now() end
+
 -- Lua runtime modules (sources exported to ./runtime for LuaLS)
 moon.bt = require("moon.bt")
 moon.ui = require("moon.ui")
@@ -1624,35 +1703,37 @@ moon.class = require("moon.class")
 moon.prefs = require("moon.prefs")
 moon.editor = require("moon.editor")
 moon.kit.ai = require("moon.kit.ai")
+moon.server = require("moon.server")
 moon.action = require("moon.action")
 moon.camera = require("moon.camera")
 moon.assets = require("moon.assets")
 moon.locale = require("moon.locale")
 moon.kit.td = require("moon.kit.td")
 moon.luadata = require("moon.luadata")
-moon.screens = require("moon.screens")
-moon.inspect = require("moon.inspect")
+moon.netplay = require("moon.netplay")
 moon.effects = require("moon.effects")
-moon.cutscene = require("moon.cutscene")
-moon.kit.shop = require("moon.kit.shop")
-moon.controls = require("moon.controls")
+moon.inspect = require("moon.inspect")
+moon.screens = require("moon.screens")
 moon.kit.loot = require("moon.kit.loot")
+moon.kit.shop = require("moon.kit.shop")
 moon.kit.dice = require("moon.kit.dice")
 moon.dialogue = require("moon.dialogue")
-moon.kit.turns = require("moon.kit.turns")
+moon.cutscene = require("moon.cutscene")
+moon.controls = require("moon.controls")
 moon.kit.waves = require("moon.kit.waves")
-moon.kit.stats = require("moon.kit.stats")
 moon.kit.cards = require("moon.kit.cards")
-moon.kit.wallet = require("moon.kit.wallet")
-moon.kit.quests = require("moon.kit.quests")
-moon.platformer = require("moon.platformer")
+moon.kit.turns = require("moon.kit.turns")
+moon.kit.stats = require("moon.kit.stats")
 moon.kit.status = require("moon.kit.status")
+moon.platformer = require("moon.platformer")
+moon.kit.quests = require("moon.kit.quests")
 moon.kit.ledger = require("moon.kit.ledger")
+moon.kit.wallet = require("moon.kit.wallet")
 moon.kit.combat = require("moon.kit.combat")
 moon.kit.tactics = require("moon.kit.tactics")
 moon.kit.progress = require("moon.kit.progress")
 moon.kit.crafting = require("moon.kit.crafting")
+moon.kit.equipment = require("moon.kit.equipment")
 moon.kit.inventory = require("moon.kit.inventory")
 moon.kit.abilities = require("moon.kit.abilities")
-moon.kit.equipment = require("moon.kit.equipment")
 moon.kit.checkpoint = require("moon.kit.checkpoint")

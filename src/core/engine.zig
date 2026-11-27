@@ -77,6 +77,8 @@ pub threadlocal var alpha: f64 = 0;
 pub threadlocal var quit_requested: bool = false;
 /// Process exit code asked for by moon.sys.quit(code) (tools, tests); the app may raise it.
 pub var exit_code_request: u8 = 0;
+/// Asks a `moon2d serve` main loop to stop from another thread (0 = keep running, else exit code + 1).
+pub var server_stop: std.atomic.Value(u8) = .init(0);
 pub threadlocal var reload_requested: bool = false;
 
 /// Command-line options that influence runtime behavior.
@@ -91,6 +93,18 @@ pub const RunOptions = struct {
     save_dir: ?[]const u8 = null,
     /// run a Lua tool from moon.tools instead of the game (moon2d check / locale / test)
     tool: ?[]const u8 = null,
+    /// moon2d serve: run the game's server (headless, real time, no frame limit)
+    serve: bool = false,
+    /// headless runs keep wall-clock pace (network bots and tests); otherwise they run flat out
+    realtime: bool = false,
+    /// moon2d serve --bots N: start N headless clients of the same game (`-- <port> bot<i>`), stop
+    /// the server when they have all exited, and fail if any of them failed
+    bots: u32 = 0,
+    bot_frames: u64 = 3600,
+    /// --net-sim latency,jitter,loss: every connection's incoming events are delayed by latency
+    /// +- jitter milliseconds; loss (percent) drops unreliable messages
+    net_sim: ?[3]f64 = null,
+    port: u16 = 7777,
     args: []const []const u8 = &.{},
 };
 pub var run_opts: RunOptions = .{};

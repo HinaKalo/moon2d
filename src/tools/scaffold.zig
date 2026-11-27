@@ -201,6 +201,28 @@ const skeletons = [_]Skeleton{
     \\}
     \\
     },
+    .{ .kind = "room", .dir = "server/rooms", .text =
+    \\-- Room "{{name}}" (moon2d serve): conf.lua server = { room = "{{name}}" } makes quick match use it.
+    \\-- Authoritative: the room runs the world, clients send inputs and mirror it (moon.netplay).
+    \\-- For 2-4 player action games, mode = "rollback" relays inputs instead (clients simulate).
+    \\return {
+    \\  mode = "authoritative",
+    \\  players = 4,
+    \\  -- level = "arena",              -- levels/arena.* loaded into room.world
+    \\  linger = 30,                     -- seconds an empty room stays open
+    \\
+    \\  -- the player's entity; its prefab's apply_input(e, input, dt) moves it (server and prediction)
+    \\  spawn_player = function(room, p)
+    \\    return room.world:spawn("player", { x = 40 * p.index, y = 80 })
+    \\  end,
+    \\
+    \\  on_join = function(room, p) room:message(nil, { kind = "joined", name = p.name }) end,
+    \\  on_leave = function(room, p, reason) end,
+    \\  on_message = function(room, p, msg) end,  -- session:message(msg) on a client
+    \\  on_tick = function(room, dt) end,
+    \\}
+    \\
+    },
     .{ .kind = "level", .dir = "levels", .text =
     \\-- Level "{{name}}": scene field level = "{{name}}".
     \\return {
@@ -224,7 +246,7 @@ pub fn gen(kind: []const u8, name: []const u8, game_dir: []const u8) u8 {
     const sk = for (skeletons) |s| {
         if (std.mem.eql(u8, s.kind, kind)) break s;
     } else {
-        log.err("unknown kind '{s}' (scene, entity, system, ui, data, level)", .{kind});
+        log.err("unknown kind '{s}' (scene, entity, system, ui, data, level, room)", .{kind});
         return 1;
     };
     for (name) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '_') {

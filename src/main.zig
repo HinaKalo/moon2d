@@ -7,6 +7,10 @@
 //!   moon2d check <game>                       check data, prefabs, scenes, levels, assets, locales
 //!   moon2d locale <game> export|import [csv]  translations as one CSV file
 //!   moon2d test <game>                        the game's tests/*.lua and tests/replays/*.rec
+//!   moon2d serve <game> [--port 7777]         the game's server: WebSocket peers, rooms, HTTP
+//!         [--bots N [--bot-frames F]]         ... plus N headless bot clients; exits when they do
+//!   --net-sim 120ms,20ms,2%                   simulate latency, jitter and loss on every connection
+//!   --realtime                                headless runs keep wall-clock pace (network bots)
 //!
 //!   --headless              no window/audio (scripts, CI)
 //!   --frames N              run N frames then quit (deterministic timing)
@@ -27,6 +31,12 @@ const docs = @import("tools/docs.zig");
 const scaffold = @import("tools/scaffold.zig");
 const assets_cli = @import("tools/assets_cli.zig");
 const web = @import("core/web.zig");
+const build_options = @import("build_options");
+
+// moon2d-server (zig build server) links no raylib: the generated stubs stand in for it.
+comptime {
+    if (build_options.server) _ = @import("raylib_stub");
+}
 
 comptime {
     _ = @import("core/detmath.zig"); // moon_sin, moon_pow, ... for the Lua sources
@@ -88,6 +98,12 @@ pub fn main(init: std.process.Init) u8 {
         opts.headless = true;
         i = 2;
     }
+    // moon2d serve <game> [--port N]: the game's server (server/main.lua, server/rooms/*.lua)
+    if (argv.len >= 2 and std.mem.eql(u8, argv[1], "serve")) {
+        opts.serve = true;
+        opts.headless = true;
+        i = 2;
+    }
     if (argv.len >= 2 and std.mem.eql(u8, argv[1], "test")) {
         if (argv.len < 3) {
             log.err("usage: moon2d test <game>", .{});
@@ -127,6 +143,40 @@ pub fn main(init: std.process.Init) u8 {
             opts.replay = next(argv, &i, a) orelse return 1;
         } else if (std.mem.eql(u8, a, "--test")) {
             opts.test_dir = next(argv, &i, a) orelse return 1;
+        } else if (std.mem.eql(u8, a, "--realtime")) {
+            opts.realtime = true;
+        } else if (std.mem.eql(u8, a, "--net-sim")) {
+            const v = next(argv, &i, a) orelse return 1;
+            var vals: [3]f64 = .{ 0, 0, 0 };
+            var it = std.mem.splitScalar(u8, v, ',');
+            var k: usize = 0;
+            while (it.next()) |part| : (k += 1) {
+                if (k >= 3) break;
+                const trimmed = std.mem.trim(u8, part, " ms%");
+                vals[k] = std.fmt.parseFloat(f64, trimmed) catch {
+                    log.err("--net-sim expects latency,jitter,loss (e.g. 120ms,20ms,2%)", .{});
+                    return 1;
+                };
+            }
+            opts.net_sim = vals;
+        } else if (std.mem.eql(u8, a, "--bots")) {
+            const v = next(argv, &i, a) orelse return 1;
+            opts.bots = std.fmt.parseInt(u32, v, 10) catch {
+                log.err("--bots expects a number", .{});
+                return 1;
+            };
+        } else if (std.mem.eql(u8, a, "--bot-frames")) {
+            const v = next(argv, &i, a) orelse return 1;
+            opts.bot_frames = std.fmt.parseInt(u64, v, 10) catch {
+                log.err("--bot-frames expects a number", .{});
+                return 1;
+            };
+        } else if (std.mem.eql(u8, a, "--port")) {
+            const v = next(argv, &i, a) orelse return 1;
+            opts.port = std.fmt.parseInt(u16, v, 10) catch {
+                log.err("--port expects a number", .{});
+                return 1;
+            };
         } else if (std.mem.eql(u8, a, "--tool")) {
             opts.tool = next(argv, &i, a) orelse return 1;
             opts.headless = true;

@@ -1,0 +1,808 @@
+-- moon.netplay — online play on top of moon.net: client sessions, room hosts, and two ways to
+-- keep worlds in sync.
+--
+-- Authoritative (any genre, any player count): the server's room runs the world; clients send
+-- inputs and mirror the world from delta snapshots. The local player's entity is predicted with
+-- the same apply_input the server uses, then corrected; other entities are interpolated ~100 ms
+-- behind. Discrete actions go as messages the room checks.
+--
+-- Rollback (2-4 players, action/fighting): every client runs the whole simulation; the server
+-- relays inputs; a client predicts missing inputs and, when the real ones arrive, restores a world
+-- snapshot and re-simulates. State hashes catch desyncs.
+--
+-- Client:
+--   local s = moon.netplay.connect("ws://127.0.0.1:7777/ws", { name = "Ada" })
+--   s:join({ mode = "quick" })                       -- or { mode = "create" } / { code = "ABCD" }
+--   each tick: moon.netplay.pump(); s:send_input({ x = ..., y = ..., fire = ... })
+--   s.world (authoritative mirror) / s:rollback_world() ; s.on = { joined = fn, message = fn, ... }
+-- Room (server/rooms/<kind>.lua, or moon.netplay.host for a listen server / tests):
+--   return { mode = "authoritative", players = 4, world = { gravity = 0 }, level = "arena",
+--            spawn_player = function(room, p) return room.world:spawn("hero", { x = 40 * p.index, y = 80 }) end,
+--            on_message = function(room, p, msg) ... end }
+-- Shared rules: the player prefab's apply_input(e, input, dt) moves it (server and prediction).
+
+local pack = moon.pack
+
+local M = { PROTOCOL = 1, handlers = {}, sessions = {}, hosts = {} }
+
+-- ------------------------------------------------------------------ event routing
+
+---Route a connection's events to `handler` (an object with :on_event(ev)).
+function M.route(conn, handler) M.handlers[conn] = handler end
+function M.unroute(conn) M.handlers[conn] = nil end
+
+---Poll moon.net once and hand every event to its connection's handler. Call once per tick
+---(moon.app does when a session or host exists). Returns events nobody handled.
+function M.pump()
+  local rest = {}
+  for _, ev in ipairs(moon.net.poll()) do
+    local h = ev.conn and M.handlers[ev.conn]
+    if h then
+      h:on_event(ev)
+    elseif M.fallback then
+      M.fallback(ev)
+    else
+      rest[#rest + 1] = ev
+    end
+  end
+  return rest
+end
+
+---Hash of everything both sides must agree on: the protocol, components and prefab names.
+function M.schema_hash()
+  local parts = { M.PROTOCOL }
+  local comps, prefabs = {}, {}
+  for name, c in pairs(moon.world.components) do comps[#comps + 1] = name .. (c.sync and "+" or "") end
+  for name in pairs(moon.world.prefabs) do prefabs[#prefabs + 1] = name end
+  table.sort(comps)
+  table.sort(prefabs)
+  parts[#parts + 1] = table.concat(comps, ",")
+  parts[#parts + 1] = table.concat(prefabs, ",")
+  return pack.hash(parts)
+end
+
+-- ------------------------------------------------------------------ replication
+
+local default_sync = { "x", "y", "flip", "vel", "anim", "health", "state", "hidden", "color", "scale", "angle" }
+
+-- fields of an entity that travel in snapshots
+local function sync_fields(e)
+  local def = moon.world.prefabs[e.prefab] or {}
+  local list = def.sync
+  local out = {}
+  local seen = {}
+  local function add(k)
+    if not seen[k] and e[k] ~= nil and type(e[k]) ~= "function" then
+      seen[k] = true
+      out[#out + 1] = k
+    end
+  end
+  if list then
+    for _, k in ipairs(list) do add(k) end
+    add("x")
+    add("y")
+  else
+    for _, k in ipairs(default_sync) do add(k) end
+  end
+  for name, c in pairs(moon.world.components) do
+    if c.sync then add(name) end
+  end
+  return out
+end
+M.sync_fields = sync_fields
+
+local function synced(e)
+  if e._dead or e.transient then return false end
+  local def = moon.world.prefabs[e.prefab] or {}
+  return def.net ~= false
+end
+
+---Build the snapshot for one viewer: changed fields against what that viewer already has
+---(`base`: id -> field -> bytes, updated in place). WebSocket keeps order, so the baseline is
+---simply what was sent last. `visible(e)` (optional) limits it to the viewer's area of interest:
+---entities that leave it are sent as gone, and arrive in full when they come back.
+function M.encode_snapshot(world, base, full, visible)
+  local ents, gone = {}, {}
+  local seen = {}
+  for _, e in ipairs(world.entities) do
+    if synced(e) and (not visible or visible(e)) then
+      seen[e.id] = true
+      local b = base[e.id]
+      local fresh = b == nil or full
+      if not b then
+        b = {}
+        base[e.id] = b
+      end
+      local changes
+      for _, k in ipairs(sync_fields(e)) do
+        local bytes = pack.encode(e[k], { skip = true })
+        if fresh or b[k] ~= bytes then
+          b[k] = bytes
+          changes = changes or {}
+          changes[k] = e[k]
+        end
+      end
+      if fresh then
+        changes = changes or {}
+        changes.prefab = e.prefab
+      end
+      if changes then ents[e.id] = changes end
+    end
+  end
+  for id in pairs(base) do
+    if not seen[id] then
+      gone[#gone + 1] = id
+      base[id] = nil
+    end
+  end
+  table.sort(gone)
+  return ents, gone
+end
+
+-- ------------------------------------------------------------------ client session
+
+local Session = {}
+Session.__index = Session
+M.Session = Session
+
+---Connect to a server. opts: name, token (reconnect), latency/jitter (simulation), world (a
+---moon.world to mirror into; default: a new one), interp (seconds behind, 0.1).
+function M.connect(url, opts)
+  opts = opts or {}
+  local conn = moon.net.connect(url, opts)
+  local s = M.session(conn, opts)
+  s.url, s.net_opts = url, opts
+  s.auto_reconnect = opts.reconnect ~= false
+  return s
+end
+
+---A session over an existing connection (moon.net.loopback for listen servers and tests).
+function M.session(conn, opts)
+  opts = opts or {}
+  local s = setmetatable({
+    conn = conn, name = opts.name or "player", token = opts.token, state = "connecting",
+    world = opts.world or moon.world.new(opts.world_opts), interp = opts.interp or 0.1,
+    seq = 0, history = {}, server_tick = 0, tick_dt = moon.sys.tick_dt(), on = opts.on or {},
+    rtt = 0, you = nil, rollback = nil, queue = {},
+  }, Session)
+  s.world.mirror = true
+  M.route(conn, s)
+  M.sessions[#M.sessions + 1] = s
+  return s
+end
+
+function Session:send(msg) return moon.net.send(self.conn, msg) end
+
+function Session:emit(name, ...)
+  local f = self.on[name]
+  if f then return f(self, ...) end
+end
+
+---Ask the server for a room: { mode = "quick" | "create", code = "ABCD", kind = "match" }.
+function Session:join(opts)
+  self.want_join = opts or { mode = "quick" }
+  if self.state == "ready" then self:send({ t = "join", mode = self.want_join.mode, code = self.want_join.code, kind = self.want_join.kind }) end
+end
+
+---Send a custom message to the room (it receives on_message(room, player, data)).
+function Session:message(data) self:send({ t = "msg", data = data }) end
+
+---Call an RPC the entity's prefab declares (rpc = { name = fn(e, room, p, args) }) on the server.
+---Only the entity's owner may, unless the prefab lists the name in rpc_public.
+function Session:rpc(entity, name, args)
+  local id = type(entity) == "table" and entity.id or entity
+  self:send({ t = "rpc", id = id, name = name, args = args })
+end
+
+function Session:close()
+  self.leaving = true
+  moon.net.close(self.conn)
+  self.state = "closed"
+end
+
+---Open a new connection to the same server with this session's seat token: the server puts it
+---back in its room, on its old seat and entity. Sessions from connect() do this by themselves when
+---the connection drops while in a room (opts.reconnect = false turns that off).
+function Session:reconnect()
+  if not self.url then return false end
+  moon.net.close(self.conn)
+  M.unroute(self.conn)
+  self.conn = moon.net.connect(self.url, self.net_opts)
+  M.route(self.conn, self)
+  self.state = "connecting"
+  self.reconnects = (self.reconnects or 0) + 1
+  return true
+end
+
+function Session:on_event(ev)
+  if ev.type == "open" then
+    self.state = "hello"
+    self:send({ t = "hello", v = M.PROTOCOL, schema = M.schema_hash(), name = self.name, token = self.token })
+  elseif ev.type == "close" then
+    if self.state == "rejected" then return end
+    local was_in_room = self.room ~= nil and self.state ~= "closed"
+    self.state, self.reason = "closed", ev.reason
+    self:emit("closed", ev.reason)
+    if was_in_room and self.auto_reconnect and not self.leaving then
+      self.retry_in = 1.0 -- seconds; Session:update counts it down
+    end
+  elseif ev.type == "message" then
+    self:handle(ev.data)
+  end
+end
+
+function Session:handle(m)
+  local t = m.t
+  if t == "welcome" then
+    self.state, self.id, self.token = "ready", m.id, m.token
+    self:emit("welcome", m)
+    if self.want_join then self:join(self.want_join) end
+  elseif t == "reject" then
+    self.state, self.reason = "rejected", m.reason
+    self:emit("rejected", m.reason)
+  elseif t == "joined" then
+    self.room, self.index, self.mode, self.code = m.room, m.index, m.mode, m.code
+    self.state = "joined"
+    self:emit("joined", m)
+  elseif t == "snap" then
+    self:apply_snapshot(m)
+  elseif t == "start" then
+    self:start_rollback(m)
+  elseif t == "ri" then
+    if self.rollback then self.rollback:remote_input(m.p, m.tick, m.input) end
+  elseif t == "desync" then
+    self.desyncs = (self.desyncs or 0) + 1
+    self:emit("desync", m.tick)
+  elseif t == "rpc_refused" then
+    self:emit("rpc_refused", m.id, m.name)
+  elseif t == "synced" then
+    self.synced = (self.synced or 0) + 1
+    self:emit("synced", m.tick)
+  elseif t == "pong" then
+    self.rtt = moon.net.now() - (m.time or moon.net.now())
+  elseif t == "msg" then
+    self:emit("message", m.data, m.from)
+  elseif t == "left" then
+    self:emit("left", m.index)
+  end
+end
+
+function Session:ping() self:send({ t = "ping", time = moon.net.now() }) end
+
+---Connection numbers for overlays: rtt (ms), kb/s in and out, pending inputs, rollback counts.
+function Session:stats()
+  local st = moon.net.stats(self.conn) or {}
+  local now_t = moon.net.now()
+  local prev = self._rate or { t = now_t, i = st.bytes_in or 0, o = st.bytes_out or 0, kin = 0, kout = 0 }
+  if now_t - prev.t >= 1 then
+    prev = { t = now_t, i = st.bytes_in or 0, o = st.bytes_out or 0,
+             kin = ((st.bytes_in or 0) - prev.i) / 1024 / (now_t - prev.t),
+             kout = ((st.bytes_out or 0) - prev.o) / 1024 / (now_t - prev.t) }
+  end
+  self._rate = prev
+  local r = self.rollback
+  return {
+    state = self.state, rtt = math.floor(self.rtt * 1000 + 0.5), kb_in = prev.kin, kb_out = prev.kout,
+    pending = #self.history, entities = #self.world.entities,
+    rollbacks = r and r.rollbacks or 0, resim = r and r.resim_ticks or 0,
+    lag = r and (r.tick - r.confirmed - 1) or 0,
+  }
+end
+
+---A small network overlay (call from a scene's ui or hud): state, ping, bandwidth, prediction.
+function Session:draw_stats(anchor)
+  local s = self:stats()
+  local text = ("%s  %d ms  in %.1f kB/s  out %.1f kB/s"):format(s.state, s.rtt, s.kb_in, s.kb_out)
+  if self.rollback then
+    text = text .. ("  rollbacks %d  behind %d"):format(s.rollbacks, s.lag)
+  else
+    text = text .. ("  unacked %d  ents %d"):format(s.pending, s.entities)
+  end
+  moon.hud.text(text, anchor or "top-right", { size = 10 })
+end
+
+-- authoritative mirror ----------------------------------------------------------------------------
+
+function Session:apply_snapshot(m)
+  local w = self.world
+  self.server_tick = m.tick
+  self.you = m.you or self.you
+  if m.full then
+    for _, e in ipairs({ table.unpack(w.entities) }) do
+      if not (m.ents and m.ents[e.id]) then e:kill() end
+    end
+  end
+  for _, id in ipairs(m.gone or {}) do
+    local e = w:get(id)
+    if e then e:kill() end
+  end
+  local now_t = m.tick * self.tick_dt
+  for id, f in pairs(m.ents or {}) do
+    local e = w:get(id)
+    if not e then
+      local props = {}
+      for k, v in pairs(f) do if k ~= "prefab" then props[k] = v end end
+      props.id = id
+      e = w:spawn(f.prefab, props)
+      e._remote = id ~= self.you
+      e._interp = { { t = now_t, x = e.x, y = e.y } }
+    else
+      local own = id == self.you
+      for k, v in pairs(f) do
+        if k ~= "prefab" and not (k == "x" or k == "y") then e[k] = v end
+      end
+      if own then
+        if f.x then e._sx = f.x end
+        if f.y then e._sy = f.y end
+      else
+        local last = e._interp[#e._interp]
+        e._interp[#e._interp + 1] = { t = now_t, x = f.x or last.x, y = f.y or last.y }
+        while #e._interp > 30 do table.remove(e._interp, 1) end
+      end
+    end
+  end
+  -- prediction: server state for our entity, then the inputs it has not seen yet
+  local me = self.you and w:get(self.you)
+  if me and m.ack then
+    if me._sx then me:set_pos(me._sx, me._sy or me.y) end
+    me._sx, me._sy = nil, nil
+    local keep = {}
+    for _, h in ipairs(self.history) do
+      if h.seq > m.ack then keep[#keep + 1] = h end
+    end
+    self.history = keep
+    if me.apply_input then
+      for _, h in ipairs(self.history) do me:apply_input(h.input, self.tick_dt) end
+    end
+  end
+  self:emit("snapshot", m)
+end
+
+---Send this tick's input; the local entity predicts it at once.
+function Session:send_input(input)
+  if self.rollback then return self.rollback:local_input(input) end
+  if self.state ~= "joined" then return end
+  self.seq = self.seq + 1
+  -- `view`: the server tick this client is showing (others are interpolated behind): rewind target
+  local view = math.floor(self.server_tick - self.interp / self.tick_dt + 0.5)
+  self:send({ t = "in", seq = self.seq, input = input, view = view })
+  self.history[#self.history + 1] = { seq = self.seq, input = input }
+  if #self.history > 120 then table.remove(self.history, 1) end
+  local me = self.you and self.world:get(self.you)
+  if me and me.apply_input then me:apply_input(input, self.tick_dt) end
+end
+
+---Advance the mirror one tick: remote entities move to their interpolated positions, animations
+---and lifetimes advance (no game logic: the server owns it).
+function Session:update(dt)
+  -- ping once a second while connected (rtt for overlays and lag-aware games)
+  if self.state == "joined" or self.state == "ready" then
+    self._ping_t = (self._ping_t or 0) + dt
+    if self._ping_t >= 1 then
+      self._ping_t = 0
+      self:ping()
+    end
+  end
+  if self.retry_in then
+    self.retry_in = self.retry_in - dt
+    if self.retry_in <= 0 then
+      self.retry_in = nil
+      if (self.reconnects or 0) < (self.max_reconnects or 10) then self:reconnect() end
+    end
+  end
+  if self.rollback then return self.rollback:update() end
+  self.server_tick = self.server_tick + 1
+  local target = self.server_tick * self.tick_dt - self.interp
+  for _, e in ipairs(self.world.entities) do
+    local b = e._interp
+    if e._remote and b and #b > 0 then
+      local x, y = b[#b].x, b[#b].y
+      for i = #b - 1, 1, -1 do
+        if b[i].t <= target then
+          local a, c = b[i], b[i + 1]
+          local k = (c.t > a.t) and math.min(1, math.max(0, (target - a.t) / (c.t - a.t))) or 1
+          x, y = a.x + (c.x - a.x) * k, a.y + (c.y - a.y) * k
+          break
+        end
+      end
+      if target < b[1].t then x, y = b[1].x, b[1].y end
+      e.x, e.y = x, y
+    end
+  end
+  self.world:update(dt)
+end
+
+-- ------------------------------------------------------------------ rollback (client side)
+
+local Rollback = {}
+Rollback.__index = Rollback
+M.Rollback = Rollback
+
+---step(world, inputs, dt): advance the simulation one tick with every player's input
+---(inputs[index]). Called by the session when the server says "start".
+function Session:start_rollback(m)
+  local def = self.rollback_def or {}
+  self.rollback = M.rollback({
+    world = self.world, players = m.players, me = m.index, delay = def.delay or 2,
+    step = def.step or function(w, inputs, dt) w:update(dt) end,
+    setup = def.setup, seed = m.seed,
+    send = function(tick, input) self:send({ t = "ri", tick = tick, input = input }) end,
+    send_hash = function(tick, h) self:send({ t = "hash", tick = tick, h = h }) end,
+  })
+  self.world.mirror = false
+  self:emit("start", m)
+end
+
+---Rollback options for this session (before the match starts): { step = fn, setup = fn, delay = 2 }.
+function Session:use_rollback(def) self.rollback_def = def end
+
+function Session:rollback_world() return self.rollback and self.rollback.world end
+
+---A rollback simulation (also usable without a session, e.g. local tests).
+function M.rollback(opts)
+  local r = setmetatable({
+    world = opts.world, players = opts.players, me = opts.me, delay = opts.delay or 2,
+    step = opts.step, send = opts.send, send_hash = opts.send_hash, dt = moon.sys.tick_dt(),
+    tick = 0, inputs = {}, used = {}, snaps = {}, confirmed = -1, last = {}, window = 60,
+    rollbacks = 0, resim_ticks = 0, hashes = {},
+  }, Rollback)
+  for p = 1, r.players do
+    r.inputs[p] = {}
+    r.last[p] = {}
+  end
+  if opts.setup then opts.setup(r.world, r.players, opts.seed) end
+  -- the first `delay` ticks have known empty inputs
+  for p = 1, r.players do
+    for t = 0, r.delay - 1 do r.inputs[p][t] = {} end
+  end
+  return r
+end
+
+function Rollback:local_input(input)
+  local t = self.tick + self.delay
+  self.inputs[self.me][t] = input
+  if self.send then self.send(t, input) end
+end
+
+function Rollback:remote_input(p, tick, input)
+  if p == self.me then return end
+  self.inputs[p][tick] = input
+  local used = self.used[tick] and self.used[tick][p]
+  if tick < self.tick and used ~= nil and pack.encode(used) ~= pack.encode(input) then
+    self:resimulate(tick)
+  end
+end
+
+local function input_for(r, p, t)
+  local real = r.inputs[p][t]
+  if real ~= nil then return real, true end
+  -- predict: the latest real input we have for that player
+  for back = t - 1, math.max(0, t - r.window), -1 do
+    local x = r.inputs[p][back]
+    if x ~= nil then return x, false end
+  end
+  return {}, false
+end
+
+function Rollback:simulate_one()
+  local t = self.tick
+  self.snaps[t] = self.world:snapshot()
+  local set = {}
+  for p = 1, self.players do set[p] = input_for(self, p, t) end
+  self.used[t] = set
+  self.step(self.world, set, self.dt)
+  self.tick = t + 1
+  -- forget what can no longer be rolled back to
+  local old = self.tick - self.window - 2
+  self.snaps[old], self.used[old] = nil, nil
+  for p = 1, self.players do self.inputs[p][old - self.window] = nil end
+end
+
+function Rollback:resimulate(from)
+  if not self.snaps[from] then return end
+  local target = self.tick
+  self.world:restore(self.snaps[from])
+  self.tick = from
+  self.rollbacks = self.rollbacks + 1
+  while self.tick < target do
+    self.resim_ticks = self.resim_ticks + 1
+    self:simulate_one()
+  end
+end
+
+---Move the confirmed frontier over ticks whose inputs are all real (mispredictions were already
+---re-simulated when the real input arrived). Every `hash_every` confirmed ticks the state after
+---that tick is hashed and reported, so the server can compare clients.
+function Rollback:confirm()
+  while self.confirmed + 1 < self.tick do
+    local t = self.confirmed + 1
+    for p = 1, self.players do
+      if self.inputs[p][t] == nil then return end
+    end
+    self.confirmed = t
+    if t % (self.hash_every or 60) == 0 and self.send_hash then
+      local after = self.snaps[t + 1] or (t + 1 == self.tick and self.world:snapshot())
+      if after then
+        local h = pack.hash(after)
+        self.hashes[t] = h
+        self.send_hash(t, h)
+      end
+    end
+  end
+end
+
+---Advance one tick (after local_input).
+function Rollback:update()
+  self:simulate_one()
+  self:confirm()
+end
+
+-- ------------------------------------------------------------------ room host (server side)
+
+local Host = {}
+Host.__index = Host
+M.Host = Host
+
+---A room: the definition from server/rooms/<kind>.lua (or a table), running in this VM.
+---Rooms on a server get their own VM (moon.server); a listen server or a test calls this directly.
+function M.host(def, opts)
+  opts = opts or {}
+  local h = setmetatable({
+    def = def, mode = def.mode or "authoritative", max = def.players or 4, players = {}, by_conn = {},
+    tick = 0, send_every = def.send_every or 2, started = false, code = opts.code, kind = opts.kind or "room",
+    hashes = {}, state = moon.pack.copy(def.state or {}), id = opts.id or 0,
+  }, Host)
+  if h.mode == "authoritative" or def.world then
+    h.world = moon.world.new(type(def.world) == "table" and def.world or {})
+    if def.level then h.level = moon.level.load(h.world, def.level) end
+  end
+  if def.on_start then def.on_start(h) end
+  M.hosts[#M.hosts + 1] = h
+  return h
+end
+
+function Host:count()
+  local n = 0
+  for _, p in pairs(self.players) do if p.connected then n = n + 1 end end
+  return n
+end
+
+function Host:full() return self:count() >= self.max end
+
+local function free_index(h)
+  for i = 1, h.max do
+    local taken = false
+    for _, p in pairs(h.players) do if p.index == i then taken = true end end
+    if not taken then return i end
+  end
+end
+
+---A connection joins (the lobby already said hello). info: { name, token }.
+function Host:join(conn, info)
+  info = info or {}
+  -- reconnect: same token, same player
+  for _, p in pairs(self.players) do
+    if info.token and p.token == info.token and not p.connected then
+      -- inputs that arrived before the drop are still applied; the client keeps numbering on
+      p.conn, p.connected = conn, true
+      self.by_conn[conn] = p
+      M.route(conn, self)
+      moon.net.send(conn, { t = "joined", room = self.id, index = p.index, mode = self.mode, code = self.code })
+      if self.world then p.base = {} end
+      if self.def.on_rejoin then self.def.on_rejoin(self, p) end
+      return p
+    end
+  end
+  local index = free_index(self)
+  if not index then
+    moon.net.send(conn, { t = "reject", reason = "room full" })
+    return nil
+  end
+  local p = { conn = conn, index = index, name = info.name or ("player" .. index), token = info.token, connected = true,
+              inputs = {}, last_input = {}, ack = 0, base = {} }
+  self.players[index] = p
+  self.by_conn[conn] = p
+  M.route(conn, self)
+  moon.net.send(conn, { t = "joined", room = self.id, index = index, mode = self.mode, code = self.code })
+  if self.world and self.def.spawn_player then
+    local e = self.def.spawn_player(self, p)
+    p.entity = e and e.id
+    if e then e.owner = p.index end
+  end
+  if self.def.on_join then self.def.on_join(self, p) end
+  if self.mode == "rollback" and self:full() and not self.started then self:start_match() end
+  return p
+end
+
+function Host:start_match()
+  self.started = true
+  local seed = self.def.seed or (moon.seed or 0)
+  for _, p in pairs(self.players) do
+    moon.net.send(p.conn, { t = "start", players = self.max, index = p.index, seed = seed })
+  end
+end
+
+function Host:leave(p, reason)
+  if not p.connected then return end
+  p.connected = false
+  self.by_conn[p.conn] = nil
+  M.unroute(p.conn)
+  if self.def.on_leave then self.def.on_leave(self, p, reason) end
+  self:broadcast({ t = "left", index = p.index })
+  if self.on_empty and self:count() == 0 then self.on_empty(self) end
+end
+
+function Host:broadcast(msg, except)
+  for _, p in pairs(self.players) do
+    if p.connected and p ~= except then moon.net.send(p.conn, msg) end
+  end
+end
+
+---Send a custom message to one player (or everyone with p = nil).
+function Host:message(p, data)
+  if p then moon.net.send(p.conn, { t = "msg", data = data }) else self:broadcast({ t = "msg", data = data }) end
+end
+
+---Listen server / tests: take a fresh connection directly (no lobby). The host answers its hello
+---and puts it in the room when it asks to join.
+function Host:accept(conn)
+  self.pending = self.pending or {}
+  self.pending[conn] = true
+  M.route(conn, self)
+end
+
+function Host:on_event(ev)
+  local p = self.by_conn[ev.conn]
+  if not p and self.pending and self.pending[ev.conn] then
+    if ev.type == "message" then
+      local m = ev.data
+      if m.t == "hello" then
+        if m.v ~= M.PROTOCOL or m.schema ~= M.schema_hash() then
+          moon.net.send(ev.conn, { t = "reject", reason = "version: please update the game" })
+        else
+          self.pending[ev.conn] = { name = m.name, token = m.token or tostring(ev.conn) }
+          moon.net.send(ev.conn, { t = "welcome", id = ev.conn, token = self.pending[ev.conn].token })
+        end
+      elseif m.t == "join" and type(self.pending[ev.conn]) == "table" then
+        local info = self.pending[ev.conn]
+        self.pending[ev.conn] = nil
+        self:join(ev.conn, info)
+      end
+    elseif ev.type == "close" then
+      self.pending[ev.conn] = nil
+    end
+    return
+  end
+  if ev.type == "close" then
+    if p then self:leave(p, ev.reason) end
+    return
+  end
+  if ev.type ~= "message" or not p then return end
+  local m = ev.data
+  if m.t == "in" then
+    p.inputs[#p.inputs + 1] = m
+    if #p.inputs > 120 then table.remove(p.inputs, 1) end
+  elseif m.t == "ri" then
+    self:broadcast({ t = "ri", p = p.index, tick = m.tick, input = m.input }, p)
+  elseif m.t == "hash" then
+    -- every client reports the hash of the same confirmed ticks; the first report is the reference
+    local seen = self.hashes[m.tick]
+    if seen == nil then
+      self.hashes[m.tick] = m.h
+    elseif seen ~= m.h then
+      self:broadcast({ t = "desync", tick = m.tick })
+      moon.sys.log("warn", ("room %d: desync at tick %d"):format(self.id, m.tick))
+    else
+      self.hash_checks = (self.hash_checks or 0) + 1
+      self:broadcast({ t = "synced", tick = m.tick })
+    end
+    self.hashes[m.tick - 600] = nil
+  elseif m.t == "ping" then
+    moon.net.send(p.conn, { t = "pong", time = m.time })
+  elseif m.t == "msg" then
+    if self.def.on_message then self.def.on_message(self, p, m.data) end
+  elseif m.t == "rpc" then
+    if not self:call_rpc(p, m.id, m.name, m.args) then
+      moon.net.send(p.conn, { t = "rpc_refused", id = m.id, name = m.name })
+    end
+  end
+end
+
+---Area of interest for player p: room def `aoi = radius` sends only entities within that distance
+---of the player's entity (prefabs with net_always = true, and the player's own entity, always go).
+function Host:visibility(p)
+  local r = self.def.aoi
+  if not r then return nil end
+  local me = p.entity and self.world:get(p.entity)
+  if not me then return nil end
+  local r2 = r * r
+  return function(e)
+    if e == me or e.net_always then return true end
+    local dx, dy = e.x - me.x, e.y - me.y
+    return dx * dx + dy * dy <= r2
+  end
+end
+
+---Positions of the synced entities over the last second, for lag compensation.
+function Host:record_history()
+  local frame = {}
+  for _, e in ipairs(self.world.entities) do
+    if not e._dead then frame[e.id] = { e.x, e.y } end
+  end
+  self.history = self.history or {}
+  self.history[self.tick] = frame
+  self.history[self.tick - (self.def.history or 60)] = nil
+end
+
+---Lag compensation: run fn() with every other entity moved back to where player p saw it (the
+---server tick its client was showing when it sent its latest input), then put them back.
+---Hit checks for p's shots go inside: room:rewind(p, function() ... world:query_rect ... end).
+function Host:rewind(p, fn)
+  local frame = p.view and self.history and self.history[p.view]
+  if not frame then return fn() end
+  local moved = {}
+  for _, e in ipairs(self.world.entities) do
+    local at = frame[e.id]
+    if at and e.id ~= p.entity and (e.x ~= at[1] or e.y ~= at[2]) then
+      moved[#moved + 1] = { e, e.x, e.y }
+      e.x, e.y = at[1], at[2]
+    end
+  end
+  local ok, a, b, c = pcall(fn)
+  for _, m in ipairs(moved) do m[1].x, m[1].y = m[2], m[3] end
+  if not ok then error(a, 0) end
+  return a, b, c
+end
+
+---RPC from a client: prefab `rpc = { name = function(e, room, p, args) end }`. By default only the
+---entity's owner (the player it was spawned for) may call; `rpc_public = { name = true }` opens one
+---to everyone. Returns false when refused.
+function Host:call_rpc(p, id, name, args)
+  local e = self.world and self.world:get(id)
+  if not e or type(name) ~= "string" then return false end
+  local rpc = e.rpc
+  local f = type(rpc) == "table" and rpc[name]
+  if type(f) ~= "function" then return false end
+  local public = type(e.rpc_public) == "table" and e.rpc_public[name]
+  if not public and e.owner ~= p.index then return false end
+  f(e, self, p, args)
+  return true
+end
+
+---Advance the room one tick: inputs (one per player per tick), the world, snapshots.
+function Host:update(dt)
+  self.tick = self.tick + 1
+  if self.world then
+    -- every input a client sent is applied exactly once (its prediction replays the same ones);
+    -- a tick without input moves nothing, and a backlog drains two per tick
+    for _, p in pairs(self.players) do
+      local e = p.entity and self.world:get(p.entity)
+      local n = #p.inputs > 3 and 2 or 1
+      for _ = 1, n do
+        local m = table.remove(p.inputs, 1)
+        if not m then break end
+        p.last_input, p.ack = m.input, m.seq
+        if m.view then p.view = m.view end
+        if e and e.apply_input then e:apply_input(m.input, dt) end
+      end
+    end
+  end
+  if self.def.on_tick then self.def.on_tick(self, dt) end
+  if self.world then
+    self.world:update(dt)
+    self:record_history()
+    if self.tick % self.send_every == 0 then
+      for _, p in pairs(self.players) do
+        if p.connected then
+          local full = next(p.base) == nil
+          local ents, gone = M.encode_snapshot(self.world, p.base, false, self:visibility(p))
+          if full or next(ents) or #gone > 0 then
+            moon.net.send(p.conn, { t = "snap", tick = self.tick, ack = p.ack, you = p.entity, ents = ents, gone = gone, full = full or nil })
+          end
+        end
+      end
+    end
+  end
+end
+
+return M

@@ -59,6 +59,10 @@ end
 local Entity = {}
 M.Entity = Entity
 
+---Prefab fields that describe the prefab rather than each entity (kept out of entity data):
+---rpc tables of functions, netplay settings.
+M.static_fields = { rpc = true, rpc_public = true, sync = true, net = true, net_always = true }
+
 local function resolve(name, seen)
   local def = M.prefabs[name]
   if not def then error("world: unknown prefab '" .. tostring(name) .. "'", 3) end
@@ -78,8 +82,8 @@ local function resolve(name, seen)
       -- skip
     elseif k == "tags" then
       for _, t in ipairs(v) do tags[t] = true end
-    elseif type(v) == "function" then
-      methods[k] = v
+    elseif type(v) == "function" or M.static_fields[k] then
+      methods[k] = v -- behaviour and per-prefab settings: shared, not copied into entities
     else
       local comp = M.components[k]
       if comp and (v == true or type(v) == "table") then
@@ -538,6 +542,7 @@ end
 ---Advance one tick: prefab update(e, dt), registered systems by order, lifetime, motion
 ---(vel + gravity, with collision for bodies), animations; killed entities are removed at the end.
 function World:update(dt)
+  if self.mirror then return self:_update_mirror(dt) end
   self.tick = self.tick + 1
   self.updating = self.updating + 1
   local prof = package.loaded["moon.prof"]
@@ -588,6 +593,21 @@ function World:update(dt)
     end
   end
   if prof then prof.finish(bt) end
+  self.updating = self.updating - 1
+  if self.updating == 0 then self:flush() end
+end
+
+---A mirror of a server's world (moon.netplay): no game logic, only animations, lifetimes and
+---systems marked side = "client".
+function World:_update_mirror(dt)
+  self.tick = self.tick + 1
+  self.updating = self.updating + 1
+  for _, s in ipairs(self.systems or M.systems) do
+    if s.side == "client" then run_system(self, s, dt) end
+  end
+  for _, e in ipairs({ table.unpack(self.entities) }) do
+    if not e._dead and e.anim then step_anim(e, dt) end
+  end
   self.updating = self.updating - 1
   if self.updating == 0 then self:flush() end
 end

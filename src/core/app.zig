@@ -21,6 +21,7 @@ const font = @import("../modules/font.zig");
 const input = @import("../modules/input.zig");
 const hooks = @import("../modules/hooks.zig");
 const jobs = @import("jobs.zig");
+const net = @import("../modules/net.zig");
 
 var state: enum { booting, running, failed } = .booting;
 var accumulator: f64 = 0;
@@ -135,6 +136,10 @@ fn startLua(first: bool) !void {
     if (engine.run_opts.tool) |t| {
         bind.pushStr(l, t);
         c.lua_setfield(l, -2, "_tool");
+    }
+    if (engine.run_opts.serve) {
+        c.lua_pushinteger(l, engine.run_opts.port);
+        c.lua_setfield(l, -2, "_serve");
     }
     if (saved_state) |s| {
         bind.pushStr(l, s);
@@ -361,6 +366,8 @@ fn drawErrorScreen() void {
 pub fn run() u8 {
     engine.headless = engine.run_opts.headless;
     deterministic = engine.run_opts.frames != null or engine.run_opts.record != null or engine.run_opts.replay != null or engine.headless;
+    // servers and real-time bots talk to the network: wall-clock time, asynchronous jobs
+    if (engine.run_opts.serve or engine.run_opts.realtime) deterministic = false;
     jobs.synchronous = deterministic;
     if (engine.run_opts.replay) |p| {
         input.loadReplay(p) catch |e| {
@@ -371,10 +378,38 @@ pub fn run() u8 {
         if (engine.run_opts.args.len == 0) engine.run_opts.args = input.replay_args;
     }
 
+    net.room_runner = runRoom;
+    if (engine.run_opts.net_sim) |v| net.setDefaultSim(v);
     startLua(true) catch {
         fail();
     };
     if (state != .failed) state = .running;
+
+    if (engine.run_opts.serve) {
+        if (comptime !engine.is_web) {
+            if (engine.run_opts.bots > 0 and state == .running) {
+                const t = std.Thread.spawn(.{}, runBots, .{}) catch null;
+                if (t) |th| th.detach();
+            }
+        }
+        // a server: tick in real time until asked to quit
+        while (!engine.quit_requested) {
+            const stop = engine.server_stop.load(.acquire);
+            if (stop > 0) {
+                exit_code = stop - 1;
+                break;
+            }
+            const t0 = std.Io.Timestamp.now(engine.io, .awake).nanoseconds;
+            frameStep();
+            if (state == .failed) {
+                exit_code = 1;
+                break;
+            }
+            paceTick(t0);
+        }
+        shutdown();
+        return @max(exit_code, engine.exit_code_request);
+    }
 
     if (engine.is_web) {
         web.setMainLoop(webFrame);
@@ -385,9 +420,117 @@ pub fn run() u8 {
         // headless without a frame budget: run one tick (scripts, tests) and exit
         engine.run_opts.frames = 1;
     }
-    while (!engine.quit_requested) frameStep();
+    while (!engine.quit_requested) {
+        const t0 = std.Io.Timestamp.now(engine.io, .awake).nanoseconds;
+        frameStep();
+        if (engine.headless and engine.run_opts.realtime) {
+            if (state == .failed) {
+                exit_code = 1;
+                break;
+            }
+            paceTick(t0);
+        }
+    }
     shutdown();
     return @max(exit_code, engine.exit_code_request);
+}
+
+/// moon2d serve --bots N: N headless real-time clients of this game connect to this server.
+fn runBots() void {
+    const io = engine.io;
+    const a = engine.gpa;
+    const opts = engine.run_opts;
+    const self_exe = std.process.executablePathAlloc(io, a) catch {
+        engine.server_stop.store(2, .release);
+        return;
+    };
+    defer a.free(self_exe);
+    var port_buf: [8]u8 = undefined;
+    const port = std.fmt.bufPrint(&port_buf, "{d}", .{opts.port}) catch "7777";
+    var frames_buf: [24]u8 = undefined;
+    const frames = std.fmt.bufPrint(&frames_buf, "{d}", .{opts.bot_frames}) catch "3600";
+    var children: [32]?std.process.Child = @splat(null);
+    const n = @min(opts.bots, children.len);
+    var failed: u32 = 0;
+    for (0..n) |i| {
+        var name_buf: [16]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buf, "bot{d}", .{i + 1}) catch "bot";
+        children[i] = std.process.spawn(io, .{ .argv = &.{ self_exe, opts.game_path, "--headless", "--realtime", "--frames", frames, "--save-dir", ".moon-test-save/bots", "--", port, name } }) catch |e| blk: {
+            log.err("bot {d}: cannot start: {s}", .{ i + 1, @errorName(e) });
+            failed += 1;
+            break :blk null;
+        };
+    }
+    for (0..n) |i| {
+        if (children[i]) |*ch| {
+            const term = ch.wait(io) catch {
+                failed += 1;
+                continue;
+            };
+            if (!term.success()) {
+                log.err("bot{d} failed", .{i + 1});
+                failed += 1;
+            }
+        }
+    }
+    if (failed > 0) {
+        log.err("bots: {d} of {d} failed", .{ failed, n });
+        engine.server_stop.store(2, .release);
+    } else {
+        log.info("bots: all {d} finished", .{n});
+        engine.server_stop.store(1, .release);
+    }
+}
+
+/// Sleep out the rest of one tick (servers, room threads, --realtime headless runs).
+fn paceTick(t0: i96) void {
+    const spent = std.Io.Timestamp.now(engine.io, .awake).nanoseconds - t0;
+    const budget: i96 = @intFromFloat(engine.tick_dt * std.time.ns_per_s);
+    if (spent < budget) engine.io.sleep(.{ .nanoseconds = budget - spent }, .awake) catch {};
+}
+
+/// A server room: its own Lua VM on this thread (net.room_start), ticking at the game's rate
+/// until stopped or until its Lua code fails.
+fn runRoom(room_id: u32, kind: []const u8, args: []const u8, stop: *std.atomic.Value(bool)) void {
+    net.setRoomInbox(room_id);
+    engine.tick_dt = if (engine.conf.tick_rate > 0) 1.0 / @as(f64, @floatFromInt(engine.conf.tick_rate)) else 1.0 / 60.0;
+    engine.tick = 0;
+    engine.time = 0;
+    const l = vm.create() catch return;
+    defer vm.destroy(l);
+    _ = c.lua_getglobal(l, "moon");
+    c.lua_createtable(l, 0, 3);
+    c.lua_pushinteger(l, room_id);
+    c.lua_setfield(l, -2, "id");
+    bind.pushStr(l, kind);
+    c.lua_setfield(l, -2, "kind");
+    bind.pushStr(l, args);
+    c.lua_setfield(l, -2, "args");
+    c.lua_setfield(l, -2, "_room");
+    c.lua_pushinteger(l, 0);
+    c.lua_setfield(l, -2, "seed");
+    c.lua_pop(l, 1);
+    vm.boot(l) catch {
+        log.err("room {d} ({s}) failed to boot", .{ room_id, kind });
+        return;
+    };
+    _ = vm.callMoon(l, "_load", &.{}) catch {
+        log.err("room {d} ({s}) failed to start", .{ room_id, kind });
+        return;
+    };
+    const budget: i96 = @intFromFloat(engine.tick_dt * std.time.ns_per_s);
+    while (!stop.load(.acquire)) {
+        const t0 = std.Io.Timestamp.now(engine.io, .awake).nanoseconds;
+        engine.tick += 1;
+        engine.time += engine.tick_dt;
+        _ = vm.callMoon(l, "_tick", &.{engine.tick_dt}) catch {
+            log.err("room {d} ({s}) stopped after an error", .{ room_id, kind });
+            return;
+        };
+        if (engine.quit_requested) break;
+        const spent = std.Io.Timestamp.now(engine.io, .awake).nanoseconds - t0;
+        if (spent < budget) engine.io.sleep(.{ .nanoseconds = budget - spent }, .awake) catch {};
+    }
 }
 
 fn shutdown() void {
@@ -396,6 +539,7 @@ fn shutdown() void {
         vm.destroy(l);
     }
     jobs.shutdown();
+    net.shutdown();
     input.shutdown();
     hooks.shutdown();
     gfx.shutdown();
@@ -410,6 +554,7 @@ pub fn runTests() u8 {
     const l = vm.create() catch return 1;
     defer {
         vm.destroy(l);
+        net.shutdown();
         input.shutdown();
         gfx.shutdown();
         font.shutdown();

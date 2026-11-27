@@ -1,0 +1,175 @@
+-- moon.server — what `moon2d serve <game>` runs.
+--
+-- The main VM is the lobby: it loads the game's folders, listens for WebSocket peers, greets them
+-- (protocol and schema checks, reconnect tokens) and puts them in rooms. Each room is
+-- server/rooms/<kind>.lua running in its own VM on its own thread (moon.netplay host).
+--
+--   conf.lua:  server = { port = 7777, room = "match", players = 2, tick_rate = 60 }
+--   server/main.lua (optional): return { on_hello = fn(peer), on_message = fn(peer, msg), on_tick = fn(dt) }
+--
+-- Lobby protocol (moon.netplay.Session speaks it): hello -> welcome (id, token) | reject; join
+-- { mode = "quick" | "create", code, kind } -> the peer is moved to a room, which answers "joined".
+-- Quick match fills open rooms of the kind first; "create" makes a private room with a 4-letter code.
+
+local M = { peers = {}, rooms = {}, codes = {}, tokens = {} }
+
+local netplay = require("moon.netplay")
+
+local function conf() return moon.conf.server or {} end
+
+local function new_token()
+  local s = {}
+  for i = 1, 16 do s[i] = string.format("%x", math.random(0, 15)) end
+  return table.concat(s)
+end
+
+local function new_code()
+  local letters = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+  for _ = 1, 100 do
+    local code = ""
+    for _ = 1, 4 do
+      local i = math.random(1, #letters)
+      code = code .. letters:sub(i, i)
+    end
+    if not M.codes[code] then return code end
+  end
+end
+
+local lobby = {}
+
+function lobby.on_event(_, ev)
+  local peer = M.peers[ev.conn]
+  if ev.type == "open" then
+    M.peers[ev.conn] = { conn = ev.conn, state = "new" }
+  elseif ev.type == "close" then
+    M.peers[ev.conn] = nil
+  elseif ev.type == "message" and peer then
+    M.handle(peer, ev.data)
+  end
+end
+
+local custom = {}
+
+function M.handle(peer, m)
+  if m.t == "hello" then
+    if m.v ~= netplay.PROTOCOL then
+      moon.net.send(peer.conn, { t = "reject", reason = "protocol" })
+      return
+    end
+    if m.schema ~= netplay.schema_hash() then
+      moon.net.send(peer.conn, { t = "reject", reason = "version: please update the game" })
+      return
+    end
+    peer.name, peer.state = m.name or "player", "ready"
+    peer.token = (m.token and M.tokens[m.token]) and m.token or new_token()
+    moon.net.send(peer.conn, { t = "welcome", id = peer.conn, token = peer.token })
+    if custom.on_hello then custom.on_hello(peer) end
+    -- a token from a running room: back into it
+    local where = M.tokens[peer.token]
+    if where and M.rooms[where] then M.place(peer, M.rooms[where]) end
+  elseif m.t == "join" and peer.state == "ready" then
+    local room
+    if m.code then
+      room = M.rooms[M.codes[m.code:upper()] or -1]
+      if not room then
+        moon.net.send(peer.conn, { t = "reject", reason = "no room " .. tostring(m.code) })
+        return
+      end
+    elseif m.mode == "create" then
+      room = M.open_room(m.kind or conf().room or "match", true)
+    else
+      local kind = m.kind or conf().room or "match"
+      for _, r in pairs(M.rooms) do
+        if r.kind == kind and not r.private and r.count < r.max and not r.started then
+          if not room or r.id < room.id then room = r end
+        end
+      end
+      room = room or M.open_room(kind, false)
+    end
+    M.place(peer, room)
+  elseif m.t == "ping" then
+    moon.net.send(peer.conn, { t = "pong", time = m.time })
+  elseif custom.on_message then
+    custom.on_message(peer, m)
+  end
+end
+
+function M.open_room(kind, private)
+  local code = private and new_code() or nil
+  local max = conf().players or 4
+  local id = moon.net.room_start(kind, { code = code, max = max })
+  local r = { id = id, kind = kind, private = private, code = code, count = 0, max = max }
+  M.rooms[id] = r
+  if code then M.codes[code] = id end
+  moon.sys.log("info", ("room %d (%s)%s opened"):format(id, kind, code and (" code " .. code) or ""))
+  return r
+end
+
+function M.place(peer, room)
+  peer.state = "room"
+  M.tokens[peer.token] = room.id
+  room.count = room.count + 1
+  moon.net.assign(peer.conn, room.id)
+  moon.net.room_send(room.id, { t = "join", conn = peer.conn, name = peer.name, token = peer.token })
+  M.peers[peer.conn] = nil
+end
+
+---Main VM of `moon2d serve`.
+function M.start(port)
+  require("moon.app").load()
+  local path = "server/main.lua"
+  if moon.fs.exists(path) then custom = assert(loadfile(path))() or {} end
+  moon.net.listen(port or conf().port or 7777)
+  netplay.fallback = function(ev)
+    if ev.type == "room" then
+      local r = M.rooms[ev.from]
+      local d = ev.data or {}
+      if r and d.t == "count" then r.count, r.started = d.count, d.started end
+      if r and d.t == "closed" then
+        if r.code then M.codes[r.code] = nil end
+        M.rooms[ev.from] = nil
+      end
+      if custom.on_room then custom.on_room(ev.from, d) end
+    else
+      lobby.on_event(nil, ev)
+    end
+  end
+  function moon.update(dt)
+    netplay.pump()
+    if custom.on_tick then custom.on_tick(dt) end
+  end
+  moon.sys.log("info", "server ready")
+end
+
+---A room VM: host server/rooms/<kind>.lua until it empties.
+function M.room_main(room)
+  require("moon.app").load()
+  local args = moon.pack.decode(room.args)
+  local path = "server/rooms/" .. room.kind .. ".lua"
+  local def = moon.fs.exists(path) and assert(loadfile(path))() or { mode = "authoritative" }
+  def.players = def.players or args.max
+  local host = netplay.host(def, { id = room.id, code = args.code, kind = room.kind })
+  local idle = 0
+  host.on_empty = function() idle = 0 end
+  netplay.fallback = function(ev)
+    if ev.type == "room" and ev.data and ev.data.t == "join" then
+      host:join(ev.data.conn, ev.data)
+      moon.net.lobby_send({ t = "count", count = host:count(), started = host.started })
+    end
+  end
+  local last_count = -1
+  function moon.update(dt)
+    netplay.pump()
+    host:update(dt)
+    if host:count() ~= last_count then
+      last_count = host:count()
+      moon.net.lobby_send({ t = "count", count = last_count, started = host.started })
+    end
+    if host:count() == 0 then
+      idle = idle + dt
+      if idle > (def.linger or 30) then moon.sys.quit() end
+    end
+  end
+end
+
+return M

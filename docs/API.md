@@ -430,6 +430,26 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `post` | `url: string, body: string\|table, callback?: fun(res: table)` | `integer` | POST a string, or a table as JSON (see request). |
 | `pending` | `` | `integer` | Requests (and other background jobs) not delivered yet. |
 
+## moon.net
+
+| function | params | returns | description |
+|---|---|---|---|
+| `connect` | `url: string, opts?: {latency?: number, jitter?: number}` | `integer` | Open a WebSocket connection (ws:// or wss:// on the web); an 'open' or 'close' event follows. Returns the connection id. |
+| `listen` | `port: integer, opts?: {host?: string}` | `boolean, string?` | Server: accept WebSocket peers (path /ws) on a port; their events arrive in this VM's inbox. Desktop only. |
+| `loopback` | `` | `integer, integer` | Two connected ends inside this process (client, server): listen-server games and tests. |
+| `send` | `conn: integer, value: any, opts?: {unreliable?: boolean}` | `boolean` | Send a value (moon.pack encoded). Unreliable sends may be dropped by the network simulator. |
+| `close` | `conn: integer` | `` | Close a connection (a 'close' event reaches the other side). |
+| `poll` | `` | `{type: 'open'\|'message'\|'close'\|'room', conn: integer, data?: any, reason?: string, from?: integer}[]` | Events delivered to this VM since the last poll (in arrival order). |
+| `sim` | `conn: integer?, opts: {latency?: number, jitter?: number, loss?: number}` | `` | Network simulation (milliseconds; loss 0..1 of unreliable messages) for one connection's incoming events, or the default for new ones with nil. |
+| `stats` | `conn: integer` | `{bytes_in: integer, bytes_out: integer, msgs_in: integer, msgs_out: integer, open: boolean}?` | Traffic counters of a connection. |
+| `assign` | `conn: integer, room: integer` | `boolean` | Server: route a connection's future events to a room VM (0 = back to the main VM). |
+| `room_start` | `kind: string, args?: any` | `integer` | Server: run server/rooms/<kind>.lua in a new Lua VM on its own thread. Returns the room id. |
+| `room_send` | `room: integer, value: any` | `boolean` | Main VM to room: a 'room' event with the value. |
+| `room_stop` | `room: integer` | `` | Stop a room VM (its thread ends after the current tick). |
+| `room_id` | `` | `integer` | This VM's room id (0 in the main VM). |
+| `lobby_send` | `value: any` | `boolean` | Room to main VM: a 'room' event with `from` = this room's id. |
+| `now` | `` | `number` | Monotonic time in seconds (for round-trip measurements). |
+
 ## Runtime modules
 
 Loaded on first use as `moon.<name>`. Sources (usage notes at the top of each file) live in `src/runtime/moon/` and are exported to `docs/runtime/moon/` for editor completion.
@@ -467,35 +487,37 @@ Loaded on first use as `moon.<name>`. Sources (usage notes at the top of each fi
 - `moon.prefs`
 - `moon.editor`
 - `moon.kit.ai`
+- `moon.server`
 - `moon.action`
 - `moon.camera`
 - `moon.assets`
 - `moon.locale`
 - `moon.kit.td`
 - `moon.luadata`
-- `moon.screens`
-- `moon.inspect`
+- `moon.netplay`
 - `moon.effects`
-- `moon.cutscene`
-- `moon.kit.shop`
-- `moon.controls`
+- `moon.inspect`
+- `moon.screens`
 - `moon.kit.loot`
+- `moon.kit.shop`
 - `moon.kit.dice`
 - `moon.dialogue`
-- `moon.kit.turns`
+- `moon.cutscene`
+- `moon.controls`
 - `moon.kit.waves`
-- `moon.kit.stats`
 - `moon.kit.cards`
-- `moon.kit.wallet`
-- `moon.kit.quests`
-- `moon.platformer`
+- `moon.kit.turns`
+- `moon.kit.stats`
 - `moon.kit.status`
+- `moon.platformer`
+- `moon.kit.quests`
 - `moon.kit.ledger`
+- `moon.kit.wallet`
 - `moon.kit.combat`
 - `moon.kit.tactics`
 - `moon.kit.progress`
 - `moon.kit.crafting`
+- `moon.kit.equipment`
 - `moon.kit.inventory`
 - `moon.kit.abilities`
-- `moon.kit.equipment`
 - `moon.kit.checkpoint`
