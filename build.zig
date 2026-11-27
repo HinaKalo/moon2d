@@ -120,8 +120,12 @@ pub fn build(b: *std.Build) !void {
     test_step.dependOn(&lua_tests.step);
     test_step.dependOn(&determinism.step);
     test_step.dependOn(&app_test.step);
+    // moon.kit end to end: the rpg template driven by tests/rpg_driver
+    const rpg_test = b.addRunArtifact(exe);
+    rpg_test.addArgs(&.{ "src/templates/rpg", "--mount", "tests/rpg_driver", "--headless", "--frames", "4000", "--save-dir", ".moon-test-save/rpg", "--", "play" });
+    test_step.dependOn(&rpg_test.step);
     // the `moon2d new` templates are runnable games themselves
-    for ([_][]const u8{ "src/templates/blank", "src/templates/platformer" }) |tpl| {
+    for ([_][]const u8{ "src/templates/blank", "src/templates/platformer", "src/templates/rpg" }) |tpl| {
         const run_tpl = b.addRunArtifact(exe);
         run_tpl.addArgs(&.{ tpl, "--headless", "--frames", "120", "--save-dir", ".moon-test-save/templates", "--", "play" });
         test_step.dependOn(&run_tpl.step);

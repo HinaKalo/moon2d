@@ -1,7 +1,7 @@
 //! moon2d — a pure-code 2D game runtime: raylib for the platform, Lua 5.4 for the game.
 //!
 //!   moon2d [game_dir|game.pak] [options] [-- game args...]
-//!   moon2d new <dir> [template]               create a game (templates: blank, platformer)
+//!   moon2d new <dir> [template]               create a game (templates: blank, platformer, rpg)
 //!   moon2d gen <kind> <name> [--game dir]     add a scene/entity/system/ui/data/level file
 //!
 //!   --headless              no window/audio (scripts, CI)

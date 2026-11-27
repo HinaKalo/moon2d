@@ -141,6 +141,18 @@ function Entity:is(tag)
 end
 function Entity:has(comp) return self[comp] ~= nil end
 
+---Every tag of the entity (prefab tags and e.tags), sorted.
+function Entity:tag_list()
+  local set = {}
+  local r = M.prefabs[self.prefab] and resolve(self.prefab)
+  if r then for t in pairs(r.tags) do set[t] = true end end
+  for t, on in pairs(self.tags or {}) do if on then set[t] = true end end
+  local out = {}
+  for t in pairs(set) do out[#out + 1] = t end
+  table.sort(out)
+  return out
+end
+
 ---Add a component (defaults from moon.component merged with `value`).
 function Entity:add(comp, value)
   local c = M.components[comp]

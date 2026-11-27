@@ -25,6 +25,21 @@ pub const templates = [_]Template{
         .{ .path = "entities/slime.lua", .data = @embedFile("../templates/platformer/entities/slime.lua") },
         .{ .path = "levels/garden.lua", .data = @embedFile("../templates/platformer/levels/garden.lua") },
     } },
+    .{ .name = "rpg", .about = "top-down action RPG on moon.kit: stats, bag, equipment, loot, a quest, enemy AI", .files = &.{
+        .{ .path = "conf.lua", .data = @embedFile("../templates/rpg/conf.lua") },
+        .{ .path = "rules.lua", .data = @embedFile("../templates/rpg/rules.lua") },
+        .{ .path = "data/items.lua", .data = @embedFile("../templates/rpg/data/items.lua") },
+        .{ .path = "data/loot.lua", .data = @embedFile("../templates/rpg/data/loot.lua") },
+        .{ .path = "data/quests.lua", .data = @embedFile("../templates/rpg/data/quests.lua") },
+        .{ .path = "entities/player.lua", .data = @embedFile("../templates/rpg/entities/player.lua") },
+        .{ .path = "entities/slime.lua", .data = @embedFile("../templates/rpg/entities/slime.lua") },
+        .{ .path = "entities/pickup.lua", .data = @embedFile("../templates/rpg/entities/pickup.lua") },
+        .{ .path = "entities/elder.lua", .data = @embedFile("../templates/rpg/entities/elder.lua") },
+        .{ .path = "entities/chest.lua", .data = @embedFile("../templates/rpg/entities/chest.lua") },
+        .{ .path = "levels/village.lua", .data = @embedFile("../templates/rpg/levels/village.lua") },
+        .{ .path = "scenes/play.lua", .data = @embedFile("../templates/rpg/scenes/play.lua") },
+        .{ .path = "scenes/bag.lua", .data = @embedFile("../templates/rpg/scenes/bag.lua") },
+    } },
 };
 
 fn findTemplate(name: []const u8) ?Template {

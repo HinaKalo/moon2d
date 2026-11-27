@@ -42,6 +42,7 @@ and the title screen, pause menu, settings, rebinding, save slots and game over 
 | Action & hit feel | Frame-data movesets with hit/cancel windows, i-frames, armor and root motion, input buffer and a priority move graph (`moon.action`); hitstop, slow motion, hit flash, view kick/zoom, impact frames, damage popups, afterimages (`moon.feel`) |
 | Game structure | Scenes, ECS, timers and coroutine scripts, tweens, events, classes, undo/redo, cutscenes |
 | App framework | `moon.app` runs a game from folders (scenes/, entities/, levels/, data/, assets/) with no main.lua; entities as plain data with prefabs, components, systems, collision bodies, sprites/animations and save/load/snapshot/hash (`moon.world`); text, LDtk and Tiled levels (`moon.level`); assets by key (`moon.assets`); built-in title, pause, settings, rebinding, save slots, game over and credits screens (`moon.screens`) drawn in a sharp UI layer; prefs, controls, HUD pieces, one-shot effects; `moon2d new` / `moon2d gen` |
+| Gameplay kits | `moon.kit.*` on plain data, content from data tables: stats with sourced modifiers and pools, levels/XP, buffs and debuffs, damage formula with defense/resistances/crits, abilities with cooldowns/costs/charges, inventory, equipment, wallet, shops, crafting (timed, stations), loot tables, a once-only ledger, quests driven by events, spawn waves, rollback-safe enemy AI (wander/patrol/melee/ranged/flee with attack tokens), achievements and statistics, checkpoints and difficulty assists; genre kits: dice, card decks, turn-based battles with rule modules, tower defense, grid tactics with forecasts and AI; HUD widgets (cooldowns, inventory grid, tooltips, minimap, quest tracker) |
 | Narrative | Dialogue graphs with conditions/actions, story blackboard with arcs, localization with plurals, typewriter dialogue box |
 | Data & saves | JSON, deterministic binary encoding with deep copy/equal/diff/patch and stable hashes (`moon.pack`), data tables with schema/reference validation, atomic checksummed saves with backup and migrations, settings |
 | Online | Asynchronous HTTP(S) requests (`moon.http`; worker threads on desktop, fetch on the web; responses recorded for replays), `wait.await` in coroutine scripts |
@@ -63,7 +64,7 @@ fetched by `zig build`.
 | `zig build web -Dtarget=wasm32-emscripten -Dgame=<dir> -Doptimize=ReleaseSmall` | `zig-out/web/<game>/index.html` |
 | `zig build web-smoke -Dtarget=wasm32-emscripten -Dgame=<dir>` | run the wasm build headless under Node (CI) |
 | `zig build web-check -Dtarget=wasm32-emscripten` | verify Lua error handling inside wasm |
-| `moon2d new <dir> [blank\|platformer]` | create a game from a template (no main.lua) |
+| `moon2d new <dir> [blank\|platformer\|rpg]` | create a game from a template (no main.lua) |
 | `moon2d gen <scene\|entity\|system\|ui\|data\|level> <name> [--game dir]` | add a skeleton file |
 
 The web build needs the Emscripten SDK once (≈1 GB, kept inside `zig-pkg/`):

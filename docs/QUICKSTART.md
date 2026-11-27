@@ -67,6 +67,23 @@ return {
 }
 ```
 
+Gameplay systems come from `moon.kit` (see `src/runtime/moon/kit.lua` for the list). They work on
+plain tables you keep in entity fields or `moon.app.state`, and read content from `data/*.lua`:
+
+```lua
+-- data/items.lua: { { id = "sword", name = "Iron sword", slot = "weapon", stats = { atk = 4 } }, ... }
+local kit = moon.kit
+e.stats = kit.stats.new({ atk = 4, def = 1, max_hp = 40 }, { hp = "max_hp" })
+e.inventory = kit.inventory.new(15)
+kit.inventory.add(e.inventory, "sword")
+kit.equipment.equip_from(e.equipment, e.inventory, 1, e.stats)      -- +4 atk while equipped
+local hit = kit.combat.damage(e.stats, foe.stats, { power = 2, crit = 0.1 }, rng)
+for _, d in ipairs(kit.loot.roll("slime", rng)) do ... end           -- data/loot.lua
+kit.quests.watch(moon.app.state.quests, self.world)                   -- deaths advance "kill" goals
+```
+
+`moon2d new mygame rpg` builds a small action RPG out of them (quest, loot, bag screen, AI).
+
 Built in: title, pause (Esc / Start), settings (volume, fullscreen, language, screen shake,
 flashes), key and gamepad rebinding, save slots with autosave, game over / victory with retry,
 credits, a loading screen and yes/no dialogs (`moon.app.push("confirm", { text, yes })`). Replace

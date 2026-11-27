@@ -85,6 +85,12 @@ function M.get(name, id)
 end
 
 ---Rows of a table sorted by id (stable iteration order).
+---Like get, but nil (no error) when the table is not loaded.
+function M.find(name, id)
+  local t = M.tables[name]
+  return t and t[id]
+end
+
 function M.list(name)
   local t = M.tables[name] or {}
   local out = {}
