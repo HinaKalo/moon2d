@@ -70,6 +70,12 @@ Four layers on one runtime:
 Requirements: **Zig 0.17.1**. Dependencies (raylib-zig 6.2, Lua 5.4.9, emsdk for the web) are
 fetched by `zig build`.
 
+```
+git clone https://github.com/HinaKalo/moon2d
+cd moon2d
+zig build run -- examples/platformer
+```
+
 | Command | Result |
 |---|---|
 | `zig build` | `zig-out/bin/moon2d.exe` |
@@ -151,3 +157,9 @@ tests/                  Lua tests, drivers, multiplayer and backend fixtures
 deploy/                 Caddyfile, Dockerfile, systemd unit
 docs/                   guides and generated references
 ```
+
+## License
+
+MIT, see [LICENSE](LICENSE). The example art and audio in `examples/action/assets` are provided
+under the same license. Third-party components and their licenses are listed in
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
