@@ -34,6 +34,7 @@ Four layers on one runtime:
 | layer | what it covers | guide |
 |---|---|---|
 | gameplay | `moon.app` folders, `moon.world` prefabs, 21 `moon.kit` rule kits, HUD pieces | [CONVENTIONS](docs/CONVENTIONS.md), [WORLD](docs/WORLD.md), [KITS](docs/KITS.md) |
+| large worlds | chunked worlds that sleep far entities, native props and terrain, world generation | [LARGE_WORLDS](docs/LARGE_WORLDS.md) |
 | multiplayer | `moon.net` WebSocket transport, `moon.netplay` (rollback, authoritative with prediction), lobby and rooms | [NETWORKING](docs/NETWORKING.md) |
 | backend | `moon.backend` HTTP routes and services on SQLite, `moon.online` client, desktop updates, deployment | [BACKEND](docs/BACKEND.md) |
 | tooling | in-game editor and profiler, `.aseprite`, scaffolding, checks, tests, bots, release | [TOOLS](docs/TOOLS.md) |
@@ -48,6 +49,7 @@ Four layers on one runtime:
 | Input | Action mapping over keyboard/mouse/gamepads, tick-accurate edges, input buffering, analog axes with deadzone, rebinding helper, text input, touch |
 | Audio | Polyphonic sounds, streamed music with fades, volume buses, a procedural sound-effect synthesizer |
 | World | LDtk and Tiled maps (layers, IntGrid, entities, properties), swept AABB collision with one-way platforms, triggers, tile grids, raycasts, spatial queries |
+| Large worlds | Chunked worlds (`moon.space`): a native spatial index, only entities near anchors (players, camera) simulated, sleep/wake with catch-up, view culling. Props (`moon.props`): tens of thousands of static objects as native records with chunked collision, y-sorted drawing interleaved with entities, hits, `becomes`/regrowth timers. Terrain (`moon.terrain`): an editable chunked tile grid with edge/corner transitions that drives collision and path costs. World generation (`moon.worldgen`, `moon.gen`): islands, Voronoi biomes, roads, scattered props and spawns from a data spec, the same for a seed on desktop and web. Automatic texture atlases (`gfx.atlas`). Budgets checked by `zig build bench` |
 | AI & grids | A* and flow fields on square/hex grids, movement ranges, line of sight, behavior trees, state machines |
 | Effects | Particle emitters, 2D lights with shadows, camera shake/zoom/follow, scene transitions |
 | Action & hit feel | Frame-data movesets with hit/cancel windows, i-frames, armor and root motion, input buffer and a priority move graph (`moon.action`); hitstop, slow motion, hit flash, view kick/zoom, impact frames, damage popups, afterimages (`moon.feel`) |
@@ -74,6 +76,7 @@ fetched by `zig build`.
 | `zig build run -- <game_dir> [-- game args]` | run a game |
 | `zig build test` | everything: unit and Lua tests, drivers for the app, kits, editor and examples, all templates, multiplayer and backend bots over real sockets |
 | `zig build docs` | `docs/moon.d.lua` (LuaLS annotations) and `docs/API.md` |
+| `zig build bench -Doptimize=ReleaseFast` | large-world benchmark (400x400 cells, 50k props, 3k creatures) against the frame budgets |
 | `zig build pack -Dgame=<dir> [-Dgui=true -Doptimize=ReleaseFast]` | standalone `zig-out/bin/game.exe` with the game inside |
 | `zig build web -Dtarget=wasm32-emscripten -Dgame=<dir> -Doptimize=ReleaseSmall` | `zig-out/web/<game>/index.html` |
 | `zig build web-smoke -Dtarget=wasm32-emscripten -Dgame=<dir>` | run the wasm build headless under Node (CI) |
@@ -104,6 +107,7 @@ Command-line options of `moon2d`: `--headless`, `--frames N`, `--screenshot out.
 | `examples/starter` | platformer | no main.lua: `moon.app` folders, prefabs, a text level, built-in menus and saves |
 | `examples/platformer` | platformer | Green Hills, the moon.app way: LDtk entities as prefabs, `moon.platformer` controller, procedural art and sounds, particles, built-in screens |
 | `examples/shmup` | vertical shooter | sprite batches, bullet patterns as coroutines, boss, bloom/CRT post effects |
+| `examples/survival` | survival (large-world flagship) | Wildwood: a generated island (`-- seed N size N`), tens of thousands of props, sleeping chunks, gathering, regrowth, day and night, minimap, whole-world saves |
 | `examples/topdown_rpg` | RPG (flagship) | Lantern Village: dialogue + story, a quest and a kit-driven side quest, combat, loot, EN/中文, day/night lights, saves, online achievements/cloud save/leaderboard, and online co-op on an authoritative server room |
 | `examples/arena` | online PvP | rollback duel (desktop and web clients in one match), local 2P, rooms with codes, bot mode for tests |
 | `examples/action` | side-scrolling action | 竹庭剑影: `moon.action` move graph with six contextual auto-moves (mashing still chains), deflects, perfect dodge + witch time, juggles, posture breaks, style ranks, a two-phase boss; `moon.feel` hit feel; art and audio from the moon asset library |
@@ -118,6 +122,7 @@ Command-line options of `moon2d`: `--headless`, `--frames N`, `--screenshot out.
 - [docs/QUICKSTART.md](docs/QUICKSTART.md) — making a game, step by step
 - [docs/CONVENTIONS.md](docs/CONVENTIONS.md) — the game folder, conf.lua, scenes, built-in screens, saves
 - [docs/WORLD.md](docs/WORLD.md) — prefabs, components, systems, levels, snapshots
+- [docs/LARGE_WORLDS.md](docs/LARGE_WORLDS.md) — chunked worlds, props, terrain, world generation
 - [docs/KITS.md](docs/KITS.md) — the gameplay kits and HUD pieces
 - [docs/NETWORKING.md](docs/NETWORKING.md) — multiplayer: transport, rollback, authoritative rooms, lobby
 - [docs/BACKEND.md](docs/BACKEND.md) — HTTP routes, services, moon.online, updates, deployment

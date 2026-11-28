@@ -23,10 +23,21 @@
 -- snapshots is that data; behavior comes back from the prefab (a metatable) when it is loaded.
 -- Fields whose name starts with "_" are runtime-only (never saved, synced or hashed).
 -- Prefab and system files are picked up by moon.app from entities/*.lua and systems/*.lua.
+--
+-- Large worlds: moon.world.new({ chunk = 512, active_radius = 2 }) indexes entities natively
+-- (moon.space) and only updates those near an anchor (entities with anchor = true, plus the points
+-- of W:set_anchor_points, e.g. the camera). Far entities sleep: no update, systems, motion,
+-- animation or lifetime; e.slept holds the tick they fell asleep, on_sleep(e) / on_wake(e, seconds)
+-- run at the transitions, always_active = true opts out. W:near / W:in_rect use the index, and
+-- W:draw only draws what is inside W.view (moon.app sets it from the camera). See docs/LARGE_WORLDS.md.
 
 local pack = moon.pack
 
-local M = { prefabs = {}, components = {}, systems = {}, layers = { "back", "world", "front" } }
+local M = {
+  prefabs = {}, components = {}, systems = {}, layers = { "back", "world", "front" },
+  prop_kinds = {}, -- name -> def (moon.world.prop_kind / props/*.lua)
+  terrain_types = {}, -- name -> def (moon.world.terrain_type / terrain/*.lua)
+}
 
 -- ------------------------------------------------------------------ registries
 
@@ -137,6 +148,87 @@ end
 -- which side this VM plays: "both" (single player), "client" or "server"
 M.side = "both"
 
+---Register a prop kind (static world object stored natively by moon.props): def = {
+---  sprite = "tree" (assets key; or image = moon.Image), frames = { {x, y, w, h, ox, oy}... },
+---  variants = 3, scale, color, body = { w, h, ox, oy } (solid), hp = 3, id = 12 (stable number),
+---  on_hit = fn(world, prop, amount, source), on_break = fn(world, prop, source) -> false keeps it,
+---  becomes = "stump" (kind it turns into when broken), on_timer = fn(world, prop) (after W:prop_timer),
+---  regrow = { after = 60, into = "tree" } (a kind that turns back into another after some seconds:
+---  stumps, picked bushes; the timer starts when a prop becomes this kind through `becomes`),
+---  ...any data your game reads through W:prop(id).def }.
+---Kinds are numbered by `id`, else by sorted name; saves store the names, so adding kinds is safe.
+function M.prop_kind(name, def)
+  def = def or {}
+  def.name = name
+  M.prop_kinds[name] = def
+  M._prop_ids = nil
+  return def
+end
+
+-- name <-> number tables for the registered prop kinds
+local function prop_ids()
+  if M._prop_ids then return M._prop_ids, M._prop_names end
+  local names = {}
+  for name in pairs(M.prop_kinds) do names[#names + 1] = name end
+  table.sort(names)
+  local ids, by_num, used = {}, {}, {}
+  for _, name in ipairs(names) do
+    local id = M.prop_kinds[name].id
+    if id then
+      if used[id] then error("world: prop kinds '" .. used[id] .. "' and '" .. name .. "' share id " .. id, 3) end
+      ids[name], by_num[id], used[id] = id, name, name
+    end
+  end
+  local nextid = 1
+  for _, name in ipairs(names) do
+    if not ids[name] then
+      while used[nextid] do nextid = nextid + 1 end
+      ids[name], by_num[nextid], used[nextid] = nextid, name, name
+    end
+  end
+  M._prop_ids, M._prop_names = ids, by_num
+  return ids, by_num
+end
+M.prop_ids = prop_ids
+
+---Register a terrain type (a ground value of moon.terrain): def = { id = 3 (stable cell value;
+---else numbered by sorted name, 0 is "nothing"), sprite = "turf.grass" (assets key; or image),
+---base = { {x, y}, ... } (variants), edges / corners (16 masks, or {x, y} of a 4x4 grid),
+---frame = source tile size, priority (higher draws over lower), color (minimap), solid = true
+---(blocks bodies), cost = 2 (path cost; solid = 0), ...game data read via W:terrain_def(cx, cy) }.
+function M.terrain_type(name, def)
+  def = def or {}
+  def.name = name
+  M.terrain_types[name] = def
+  M._terrain_ids = nil
+  return def
+end
+
+local function terrain_ids()
+  if M._terrain_ids then return M._terrain_ids, M._terrain_names end
+  local names = {}
+  for name in pairs(M.terrain_types) do names[#names + 1] = name end
+  table.sort(names)
+  local ids, by_num, used = {}, {}, { [0] = "(none)" }
+  for _, name in ipairs(names) do
+    local id = M.terrain_types[name].id
+    if id then
+      if used[id] then error("world: terrain types '" .. used[id] .. "' and '" .. name .. "' share id " .. id, 3) end
+      ids[name], by_num[id], used[id] = id, name, name
+    end
+  end
+  local nextid = 1
+  for _, name in ipairs(names) do
+    if not ids[name] then
+      while used[nextid] do nextid = nextid + 1 end
+      ids[name], by_num[nextid], used[nextid] = nextid, name, name
+    end
+  end
+  M._terrain_ids, M._terrain_names = ids, by_num
+  return ids, by_num
+end
+M.terrain_ids = terrain_ids
+
 -- ------------------------------------------------------------------ entity methods
 
 function Entity:alive() return not self._dead end
@@ -145,6 +237,8 @@ function Entity:is(tag)
   return (r and r.tags[tag]) or (self.tags ~= nil and self.tags[tag] == true) or false
 end
 function Entity:has(comp) return self[comp] ~= nil end
+---Asleep in a chunked world (too far from every anchor to be updated).
+function Entity:sleeping() return rawget(self, "slept") ~= nil end
 
 ---Every tag of the entity (prefab tags and e.tags), sorted.
 function Entity:tag_list()
@@ -247,6 +341,7 @@ function Entity:set_pos(x, y)
     local b = self.body
     w.physics:set_rect(self._body, x + b.ox, y + b.oy)
   end
+  if w and w.space and not self._dead then w.space:update(self) end
 end
 
 function Entity:distance(other)
@@ -270,6 +365,9 @@ M.World = World
 
 ---Create a world. opts: gravity (pixels/s^2 for entities with vel), cell_size (physics hash),
 ---layers (draw order, default { "back", "world", "front" }), ysort (sort the "world" layer by y).
+---Large worlds: chunk (pixels; turns on the spatial index and sleeping), active_radius (chunks
+---around each anchor that stay awake, default 2), index = true (spatial index without sleeping),
+---index_cell (query bucket size, default 128), draw_margin (pixels around W.view still drawn).
 function M.new(opts)
   opts = opts or {}
   local w = setmetatable({
@@ -277,10 +375,29 @@ function M.new(opts)
     gravity = opts.gravity or 0, ysort = opts.ysort ~= false,
     layers = opts.layers or M.layers, listeners = {}, tick = 0,
     cell_size = opts.cell_size or 64, updating = 0, systems = opts.systems,
+    draw_margin = opts.draw_margin or 96,
   }, World)
   w.layer_index = {}
   for i, l in ipairs(w.layers) do w.layer_index[l] = i end
+  if opts.chunk or opts.index then
+    w.space = moon.space.new({
+      cell = opts.index_cell or 128, chunk = opts.chunk or 512, radius = opts.active_radius or 2,
+    })
+    w.chunked = opts.chunk ~= nil
+    w._active, w._woke, w._slept, w._n_active = {}, {}, {}, 0
+  end
   return w
+end
+
+---Anchor positions besides anchor entities: { x1, y1, x2, y2, ... } (moon.app passes the camera).
+function World:set_anchor_points(points)
+  if self.space then self.space:set_points(points) end
+end
+
+---Whether a position is in an awake chunk (always true without chunks).
+function World:is_active(x, y)
+  if not self.chunked then return true end
+  return self.space:is_active(x, y)
 end
 
 function World:_physics()
@@ -344,7 +461,11 @@ function World:spawn(prefab, props)
   self.by_id[e.id] = e
   prepare(self, e)
   self:_refresh(e)
-  if e.on_spawn then e:on_spawn() end
+  if self.space then self.space:add(e) end
+  if e.on_spawn then
+    e:on_spawn()
+    if self.space and not e._dead then self.space:update(e) end
+  end
   return e
 end
 
@@ -364,6 +485,7 @@ function World:flush()
     if e.on_destroy then e:on_destroy() end
     if e._body and self.physics then self.physics:remove(e._body) end
     rawset(e, "_body", nil)
+    if self.space then self.space:remove(e.id) end
     self.by_id[e.id] = nil
     self:_refresh(e)
   end
@@ -427,8 +549,25 @@ function World:find(what)
   end
 end
 
+local function filter_into(out, n, what)
+  local j = 0
+  for i = 1, n do
+    local e = out[i]
+    out[i] = nil
+    if not e._dead and (not what or e.prefab == what or e:is(what)) then
+      j = j + 1
+      out[j] = e
+    end
+  end
+  return out
+end
+
 ---Live entities within radius r of (x, y), nearest first; optional tag/prefab filter.
 function World:near(x, y, r, what)
+  if self.space then
+    local out = {}
+    return filter_into(out, self.space:circle(x, y, r, out), what)
+  end
   local out = {}
   local r2 = r * r
   for _, e in ipairs(self.entities) do
@@ -443,6 +582,21 @@ function World:near(x, y, r, what)
     return a.e.id < b.e.id
   end)
   for i, v in ipairs(out) do out[i] = v.e end
+  return out
+end
+
+---Live entities whose position is inside the rectangle, by id (spatial index when the world has
+---one, else a scan); optional tag/prefab filter.
+function World:in_rect(x, y, w, h, what)
+  local out = {}
+  if self.space then return filter_into(out, self.space:rect(x, y, w, h, out), what) end
+  for _, e in ipairs(self.entities) do
+    if not e._dead and e.x >= x and e.x < x + w and e.y >= y and e.y < y + h
+      and (not what or e.prefab == what or e:is(what)) then
+      out[#out + 1] = e
+    end
+  end
+  table.sort(out, function(a, b) return a.id < b.id end)
   return out
 end
 
@@ -486,29 +640,74 @@ local function has_all(e, comps)
   return true
 end
 
+local EMPTY = {}
+
+-- copy list[1..#list] into a scratch table (no allocation per tick, no Lua stack limit)
+local function copy_into(dst, list)
+  local n = #list
+  for i = 1, n do dst[i] = list[i] end
+  for i = n + 1, #dst do dst[i] = nil end
+  return dst, n
+end
+
+local function side_ok(s)
+  return not (s.side and s.side ~= "both" and M.side ~= "both" and s.side ~= M.side)
+end
+
 local function run_system(w, s, dt)
-  if s.side and s.side ~= "both" and M.side ~= "both" and s.side ~= M.side then return end
+  if not side_ok(s) then return end
   if s.pre then s.pre(w, dt) end
   local fn = s.update
   if fn then
-    local comps = s.components or {}
+    local comps = s.components or EMPTY
     local list = s.tag and w:tagged(s.tag) or w:query(table.unpack(comps))
     if #list > 0 then
-      local snapshot = { table.unpack(list) }
-      for i = 1, #snapshot do
+      local scratch = s._scratch or {}
+      s._scratch = nil -- a system running inside itself gets its own copy
+      local snapshot, n = copy_into(scratch, list)
+      for i = 1, n do
         local e = snapshot[i]
         if not e._dead and (not s.tag or has_all(e, comps)) then fn(e, dt, w) end
       end
+      for i = 1, n do snapshot[i] = nil end
+      s._scratch = snapshot
     end
   end
   if s.post then s.post(w, dt) end
 end
 
+-- chunked worlds: systems see the awake entities only (in id order)
+local function run_system_active(w, s, dt, list, n)
+  if not side_ok(s) then return end
+  if s.pre then s.pre(w, dt) end
+  local fn = s.update
+  if fn then
+    local comps = s.components or EMPTY
+    local tag = s.tag
+    for i = 1, n do
+      local e = list[i]
+      if not e._dead and has_all(e, comps) and (not tag or e:is(tag)) then fn(e, dt, w) end
+    end
+  end
+  if s.post then s.post(w, dt) end
+end
+
+-- the resolved animation set is cached on the entity (_adef, keyed by its name) so the asset
+-- lookup does not build a string per entity per tick; moon.assets bumps its generation on reload
 local function anim_def(e)
-  local a = e.anim
+  local a = rawget(e, "anim")
   local assets = moon.assets
-  local def = assets and assets.anim_def(a.name or e.prefab)
-  return def and def.anims[a.play], def
+  if not assets then return nil end
+  local name = a.name or e.prefab
+  local def = rawget(e, "_adef")
+  if def == nil or rawget(e, "_adef_name") ~= name or rawget(e, "_adef_gen") ~= assets.generation then
+    def = assets.anim_def(name) or false
+    rawset(e, "_adef", def)
+    rawset(e, "_adef_name", name)
+    rawset(e, "_adef_gen", assets.generation)
+  end
+  if not def then return nil end
+  return def.anims[a.play], def
 end
 
 local function step_anim(e, dt)
@@ -540,60 +739,105 @@ local function step_anim(e, dt)
   end
 end
 
+-- the built-in components of one entity: lifetime, motion (vel + gravity, collision), animation
+local function step_builtin(w, e, dt)
+  local life = e.lifetime
+  if life then
+    life = life - dt
+    e.lifetime = life
+    if life <= 0 then e:kill() end
+  end
+  local v = e.vel
+  if v and not e._dead then
+    local g = e.gravity or w.gravity
+    if g ~= 0 then v.y = v.y + g * dt end
+    if v.drag then
+      local k = math.max(0, 1 - v.drag * dt)
+      v.x, v.y = v.x * k, v.y * k
+    end
+    local hits = e:move(v.x * dt, v.y * dt)
+    if hits and e.body then
+      for _, h in ipairs(hits) do
+        if h.kind ~= "trigger" then
+          if h.ny ~= 0 and (h.ny < 0) == (v.y > 0) then v.y = 0 end
+          if h.nx ~= 0 and (h.nx < 0) == (v.x > 0) then v.x = 0 end
+        end
+      end
+    end
+  end
+  if e.anim and not e._dead then step_anim(e, dt) end
+end
+
+-- chunked worlds: decide who is awake, run the sleep/wake transitions; returns the awake list
+function World:_step_activity(dt)
+  local sp = self.space
+  sp:sync(self._active, self._n_active)
+  local na, nw, ns = sp:step(self._active, self._woke, self._slept)
+  self._n_active = na
+  local slept, woke = self._slept, self._woke
+  for i = 1, ns do
+    local e = slept[i]
+    e.slept = self.tick
+    if e.on_sleep then e:on_sleep() end
+  end
+  for i = 1, nw do
+    local e = woke[i]
+    local t = e.slept or self.tick
+    e.slept = nil
+    if e.on_wake then e:on_wake((self.tick - t) * dt) end
+  end
+  return self._active, na
+end
+
 ---Advance one tick: prefab update(e, dt), registered systems by order, lifetime, motion
 ---(vel + gravity, with collision for bodies), animations; killed entities are removed at the end.
+---Chunked worlds only run the awake entities, in id order.
 function World:update(dt)
   if self.mirror then return self:_update_mirror(dt) end
   self.tick = self.tick + 1
   self.updating = self.updating + 1
   local prof = package.loaded["moon.prof"]
   if prof and not prof.on then prof = nil end
+  local list, n
+  local chunked = self.chunked
+  local scratch
+  self.dt = dt
+  if chunked then
+    local at = prof and prof.begin("world: activity")
+    list, n = self:_step_activity(dt)
+    if prof then prof.finish(at) end
+  end
+  if self._props then self:_step_props() end
+  if not chunked then
+    scratch = (self.updating == 1 and self._iter) or {}
+    self._iter = nil
+    list, n = copy_into(scratch, self.entities)
+  end
   -- prefab behavior
   local pt = prof and prof.begin("world: prefab update")
-  local list = { table.unpack(self.entities) }
-  for i = 1, #list do
+  for i = 1, n do
     local e = list[i]
     if not e._dead and e.update then e:update(dt) end
   end
   if prof then prof.finish(pt) end
   for _, s in ipairs(self.systems or M.systems) do
     local st = prof and prof.begin("system: " .. s.name)
-    run_system(self, s, dt)
+    if chunked then run_system_active(self, s, dt, list, n) else run_system(self, s, dt) end
     if prof then prof.finish(st) end
   end
   local bt = prof and prof.begin("world: motion/anim/lifetime")
-  -- built-in components
-  for i = 1, #list do
+  for i = 1, n do
     local e = list[i]
-    if not e._dead then
-      local life = e.lifetime
-      if life then
-        life = life - dt
-        e.lifetime = life
-        if life <= 0 then e:kill() end
-      end
-      local v = e.vel
-      if v and not e._dead then
-        local g = e.gravity or self.gravity
-        if g ~= 0 then v.y = v.y + g * dt end
-        if v.drag then
-          local k = math.max(0, 1 - v.drag * dt)
-          v.x, v.y = v.x * k, v.y * k
-        end
-        local hits = e:move(v.x * dt, v.y * dt)
-        if hits and e.body then
-          for _, h in ipairs(hits) do
-            if h.kind ~= "trigger" then
-              if h.ny ~= 0 and (h.ny < 0) == (v.y > 0) then v.y = 0 end
-              if h.nx ~= 0 and (h.nx < 0) == (v.x > 0) then v.x = 0 end
-            end
-          end
-        end
-      end
-      if e.anim and not e._dead then step_anim(e, dt) end
-    end
+    if not e._dead then step_builtin(self, e, dt) end
   end
   if prof then prof.finish(bt) end
+  if chunked then
+    self.space:sync(list, n)
+  else
+    for i = 1, n do list[i] = nil end
+    self._iter = scratch
+    if self.space then self.space:sync(self.entities) end
+  end
   self.updating = self.updating - 1
   if self.updating == 0 then self:flush() end
 end
@@ -606,9 +850,12 @@ function World:_update_mirror(dt)
   for _, s in ipairs(self.systems or M.systems) do
     if s.side == "client" then run_system(self, s, dt) end
   end
-  for _, e in ipairs({ table.unpack(self.entities) }) do
+  local list, n = copy_into({}, self.entities)
+  for i = 1, n do
+    local e = list[i]
     if not e._dead and e.anim then step_anim(e, dt) end
   end
+  if self.space then self.space:sync(self.entities) end
   self.updating = self.updating - 1
   if self.updating == 0 then self:flush() end
 end
@@ -656,7 +903,13 @@ local function draw_entity(e, custom)
   local sp = rawget(e, "sprite")
   if sp and assets then
     local key = type(sp) == "table" and sp[1] or sp
-    local img = assets.image(key)
+    local img = rawget(e, "_img")
+    if not img or rawget(e, "_img_key") ~= key or rawget(e, "_img_gen") ~= assets.generation then
+      img = assets.image(key)
+      rawset(e, "_img", img)
+      rawset(e, "_img_key", key)
+      rawset(e, "_img_gen", assets.generation)
+    end
     local w, h = img:size()
     local ox = type(sp) == "table" and sp.ox or w / 2
     local oy = type(sp) == "table" and sp.oy or h
@@ -678,20 +931,41 @@ local function draw_entity(e, custom)
   end
 end
 
----Draw every entity with draw()/anim/sprite/shape, by layer, z, then y (ysort), then id.
+---Draw every entity with draw()/anim/sprite/shape, by layer, z, then y (ysort), then id. With a
+---spatial index and W.view = {x, y, w, h} (moon.app sets it from the camera), only entities within
+---the view plus draw_margin are drawn; draw_always = true entities are always drawn.
 function World:draw()
   -- Frame coherence: start from last frame's order (new entities appended) and insertion-sort it,
   -- which is linear while little changes; a big reshuffle falls back to table.sort. Sort keys are
-  -- computed once per entity into parallel arrays.
+  -- computed once per entity into parallel arrays, reused from frame to frame.
+  local prof = package.loaded["moon.prof"]
+  if prof and not prof.on then prof = nil end
+  local zone = prof and prof.begin("world: draw")
   local li = self.layer_index
   local world_layer = li.world or 2
   local ysort = self.ysort
   local stamp = (self._draw_stamp or 0) + 1
   self._draw_stamp = stamp
-  local list, fns, kl, kz, ky, kid = {}, {}, {}, {}, {}, {}
+  local buf = self._dbuf
+  if not buf then
+    buf = { list = {}, fns = {}, kl = {}, kz = {}, ky = {}, kid = {}, order = {}, vis = {} }
+    self._dbuf = buf
+  end
+  local list, fns, kl, kz, ky, kid = buf.list, buf.fns, buf.kl, buf.kz, buf.ky, buf.kid
   local n = 0
+  local source = self.entities
+  local culled = false
+  local view = self.view
+  if self.space and view then
+    local m = self.draw_margin
+    local vis = buf.vis
+    local nv = self.space:rect(view.x - m, view.y - m, view.w + m * 2, view.h + m * 2, vis, true)
+    for i = 1, nv do rawset(vis[i], "_vstamp", stamp) end
+    source, culled = vis, true
+  end
   local function take(e)
     if rawget(e, "_dead") or rawget(e, "hidden") or rawget(e, "_drawn") == stamp then return end
+    if culled and rawget(e, "_vstamp") ~= stamp then return end
     local mt = getmetatable(e)
     local custom = mt and rawget(mt, "draw")
     if custom or rawget(e, "anim") or rawget(e, "sprite") or rawget(e, "shape") then
@@ -704,8 +978,9 @@ function World:draw()
       kid[n] = rawget(e, "id") or 0
     end
   end
-  for _, e in ipairs(self._draw_prev or {}) do take(e) end
-  for _, e in ipairs(self.entities) do take(e) end
+  local prev = self._draw_prev
+  if prev then for i = 1, #prev do take(prev[i]) end end
+  for i = 1, #source do take(source[i]) end
 
   local function less(a, b)
     local la, lb = kl[a], kl[b]
@@ -715,8 +990,9 @@ function World:draw()
     if ysort and la == world_layer and ky[a] ~= ky[b] then return ky[a] < ky[b] end
     return kid[a] < kid[b]
   end
-  local order = {}
+  local order = buf.order
   for i = 1, n do order[i] = i end
+  for i = n + 1, #order do order[i] = nil end
   -- insertion sort with a budget of moves
   local budget, moves, ok = n * 4 + 64, 0, true
   for i = 2, n do
@@ -738,15 +1014,49 @@ function World:draw()
     table.sort(order, less)
   end
 
-  local sorted = {}
+  local sorted = buf.sorted_spare or {}
   tinted = false
+  local props = self._props
+  local props_open = false
+  local ter = self.terrain
+  if ter then
+    if view then ter:draw(view.x, view.y, view.w, view.h) else ter:draw(-1e9, -1e9, 2e9, 2e9) end
+  end
+  if props then
+    if view then
+      local m = self.draw_margin
+      -- props hang above their feet: extend the view downwards by the margin only, upwards by more
+      props:begin_draw(view.x - m, view.y - m, view.w + m * 2, view.h + m * 3)
+    else
+      props:begin_draw(-1e9, -1e9, 2e9, 2e9)
+    end
+    props_open = true
+  end
   for i = 1, n do
     local k = order[i]
     sorted[i] = list[k]
+    if props_open then
+      local layer = kl[k]
+      if layer == world_layer then
+        untint(moon.gfx)
+        if ysort then props:draw_until(ky[k]) else props:draw_rest() props_open = false end
+      elseif layer > world_layer then
+        props:draw_rest()
+        props_open = false
+      end
+    end
     draw_entity(list[k], fns[k] or nil)
   end
+  if props_open then props:draw_rest() end
+  self.props_drawn = props and props:drawn() or 0
+  for i = n + 1, #sorted do sorted[i] = nil end
+  for i = 1, n do list[i] = nil end
+  for i = n + 1, #list do list[i] = nil end
   untint(moon.gfx)
+  buf.sorted_spare = prev
   self._draw_prev = sorted
+  self.drawn = n
+  if prof then prof.finish(zone) end
 end
 
 ---Outline bodies and entity anchors (F3 debug view).
@@ -759,6 +1069,318 @@ function World:debug_draw()
     g.line(e.x, e.y - 2, e.x, e.y + 2)
   end
   g.set_color("white")
+end
+
+-- ------------------------------------------------------------------ props
+
+local function resolve_image(def)
+  local image = def.image
+  if type(image) == "function" then image = image(def) end -- procedural art, made on first use
+  if not image and def.sprite and moon.assets then image = moon.assets.image(def.sprite) end
+  return image
+end
+
+-- frames of a prop kind relative to its own image
+local function kind_frames(def, image)
+  if def.frames then return def.frames end
+  if not image then return nil end
+  local iw, ih = image:size()
+  if def.frame_size then
+    -- a grid sheet: frame_size = { w, h }; frames left to right, top to bottom
+    local frames = {}
+    local fw, fh = def.frame_size[1], def.frame_size[2]
+    for fy = 0, ih - fh, fh do
+      for fx = 0, iw - fw, fw do frames[#frames + 1] = { x = fx, y = fy, w = fw, h = fh, ox = def.ox, oy = def.oy } end
+    end
+    return frames
+  end
+  return { { x = 0, y = 0, w = iw, h = ih, ox = def.ox, oy = def.oy } }
+end
+
+---Pack the images of these definitions into one atlas (moon.gfx.atlas) so they draw in one batch.
+---Returns image -> {atlas, x, y} offsets, or nil when there is nothing to pack.
+local function pack_images(defs)
+  local imgs, index = {}, {}
+  for _, d in ipairs(defs) do
+    local img = d.image
+    if img and not index[img] then
+      imgs[#imgs + 1] = img
+      index[img] = #imgs
+    end
+  end
+  if #imgs < 2 or M.atlas == false then return nil end
+  local atlas, rects = moon.gfx.atlas(imgs)
+  local out = {}
+  for img, i in pairs(index) do out[img] = { atlas = atlas, x = rects[i].x, y = rects[i].y } end
+  return out
+end
+M.pack_images = pack_images
+
+local function define_kinds(store)
+  local ids = prop_ids()
+  local list = {}
+  for name, id in pairs(ids) do list[#list + 1] = { name = name, id = id } end
+  table.sort(list, function(a, b) return a.id < b.id end)
+  for _, k in ipairs(list) do
+    k.def = M.prop_kinds[k.name]
+    k.image = resolve_image(k.def)
+    k.frames = kind_frames(k.def, k.image)
+  end
+  local packed = pack_images(list)
+  for _, k in ipairs(list) do
+    local image, frames = k.image, k.frames
+    local at = packed and image and packed[image]
+    if at then
+      local moved = {}
+      for i, f in ipairs(frames) do
+        moved[i] = { x = f.x + at.x, y = f.y + at.y, w = f.w, h = f.h, ox = f.ox, oy = f.oy }
+      end
+      image, frames = at.atlas, moved
+    end
+    local def = k.def
+    store:kind(k.id, {
+      image = image, frames = frames, variants = def.variants, color = def.color, scale = def.scale,
+      body = def.body, hp = def.hp,
+    })
+  end
+end
+
+---The world's prop store (moon.props), created on first use with every registered kind defined
+---and solid props bound to the world's physics. Drawn and saved with the world.
+function World:props()
+  local store = self._props
+  if store then return store end
+  store = moon.props.new({ chunk = self.space and select(2, self.space:config()) or 512 })
+  define_kinds(store)
+  store:bind(self:_physics())
+  if not self.chunked then store:activate_all() end
+  self._props, self._props_sig = store, nil
+  return store
+end
+
+---Re-read prop kinds (after hot reload or moon.world.prop_kind changes).
+function World:refresh_prop_kinds()
+  if self._props then define_kinds(self._props) end
+end
+
+local function kind_number(name)
+  local id = prop_ids()[name]
+  if not id then error("world: unknown prop kind '" .. tostring(name) .. "'", 3) end
+  return id
+end
+
+---Place a prop: W:place("tree", x, y, { variant, stage, hp, data }). Returns its id.
+function World:place(name, x, y, opts)
+  return self:props():add(kind_number(name), x, y, opts)
+end
+
+---A prop as a table {id, kind, name, def, x, y, variant, stage, hp, data, due}, or nil.
+function World:prop(id)
+  local p = self:props():get(id)
+  if not p then return nil end
+  local _, names = prop_ids()
+  p.name = names[p.kind]
+  p.def = M.prop_kinds[p.name]
+  return p
+end
+
+---Ids of props within r of (x, y), nearest first; optional kind name.
+function World:props_near(x, y, r, name)
+  return self:props():at(x, y, r, name and kind_number(name) or nil)
+end
+
+---The nearest prop within r (optionally of a kind), as W:prop(id) gives it.
+function World:prop_near(x, y, r, name)
+  local id = self:props_near(x, y, r, name)[1]
+  return id and self:prop(id) or nil
+end
+
+function World:remove_prop(id) return self:props():remove(id) end
+
+---Change prop fields (variant, stage, hp, data, x, y, kind = name).
+function World:set_prop(id, fields)
+  if fields.kind and type(fields.kind) == "string" then
+    local f = {}
+    for k, v in pairs(fields) do f[k] = v end
+    f.kind = kind_number(fields.kind)
+    fields = f
+  end
+  self:props():set(id, fields)
+end
+
+---Damage a prop: on_hit runs, and at 0 hp on_break; unless it returns false the prop is removed,
+---or turned into def.becomes (hp reset). Returns the hp left (-1 for a stale id).
+function World:hit_prop(id, amount, source)
+  local store = self:props()
+  local left = store:hit(id, amount or 1)
+  if left < 0 then return left end
+  local p = self:prop(id)
+  local def = p.def or {}
+  if def.on_hit then def.on_hit(self, p, amount or 1, source) end
+  if left == 0 and store:has(id) then
+    local keep = def.on_break and def.on_break(self, p, source)
+    if keep ~= false and store:has(id) then
+      if def.becomes then
+        local nk = kind_number(def.becomes)
+        local ndef = M.prop_kinds[def.becomes]
+        store:set(id, { kind = nk, hp = ndef.hp or 1, stage = 0 })
+        if ndef.regrow then self:prop_timer(id, ndef.regrow.after or 60) end
+      else
+        store:remove(id)
+      end
+    end
+  end
+  return left
+end
+
+---Run def.on_timer(world, prop) for this prop after `seconds` of world time (ticks are counted
+---even while its chunk sleeps: regrowth, spoiling, fires burning out).
+function World:prop_timer(id, seconds)
+  local ticks = math.max(1, math.floor(seconds / (self.dt or 1 / 60) + 0.5))
+  self:props():set(id, { due = self.tick + ticks })
+end
+
+-- once per tick: due timers, and physics bodies for the awake chunks
+function World:_step_props()
+  local store = self._props
+  if not store then return end
+  if self.chunked then
+    local sig = self.space:signature()
+    if sig ~= self._props_sig then
+      self._props_sig = sig
+      local chunks = self.space:active_chunks()
+      if #chunks == 0 then store:activate_all() else store:activate(chunks) end
+    end
+  end
+  local due = store:take_due(self.tick)
+  if #due > 0 then
+    local _, names = prop_ids()
+    for _, id in ipairs(due) do
+      local p = self:prop(id)
+      local def = p and M.prop_kinds[names[p.kind]]
+      if def and def.on_timer then
+        def.on_timer(self, p)
+      elseif def and def.regrow and def.regrow.into then
+        local ndef = M.prop_kinds[def.regrow.into]
+        store:set(id, { kind = kind_number(def.regrow.into), hp = ndef and ndef.hp or 1, stage = 0 })
+        if ndef and ndef.regrow then self:prop_timer(id, ndef.regrow.after or 60) end
+      end
+    end
+  end
+end
+
+-- ------------------------------------------------------------------ terrain
+
+-- a frame spec moved by (dx, dy): a list of rects, or a {x, y} grid origin
+local function offset_frames(spec, dx, dy)
+  if spec == nil then return nil end
+  if spec[1] == nil and spec.x then return { x = spec.x + dx, y = spec.y + dy } end
+  local out = {}
+  for i, f in ipairs(spec) do out[i] = { x = (f.x or 0) + dx, y = (f.y or 0) + dy, w = f.w, h = f.h } end
+  return out
+end
+
+local function define_terrain_types(w)
+  local t = w.terrain
+  local ids = terrain_ids()
+  local solid, costs = {}, {}
+  local list = {}
+  for name, id in pairs(ids) do list[#list + 1] = { name = name, id = id } end
+  table.sort(list, function(a, b) return a.id < b.id end)
+  for _, k in ipairs(list) do
+    k.def = M.terrain_types[k.name]
+    k.image = resolve_image(k.def)
+  end
+  local packed = pack_images(list)
+  for _, k in ipairs(list) do
+    local def, image, id = k.def, k.image, k.id
+    if image then
+      local base, edges, corners = def.base or { { x = 0, y = 0 } }, def.edges, def.corners
+      local at = packed and packed[image]
+      if at then
+        image = at.atlas
+        base, edges, corners = offset_frames(base, at.x, at.y), offset_frames(edges, at.x, at.y), offset_frames(corners, at.x, at.y)
+      end
+      t:type(id, { image = image, base = base, edges = edges, corners = corners,
+        priority = def.priority, color = def.tint, frame = def.frame })
+    end
+    if def.solid then
+      solid[#solid + 1] = id
+      costs[id] = 0
+    elseif def.cost then
+      costs[id] = def.cost
+    end
+  end
+  table.sort(solid)
+  -- no solid type: an empty list would make every non-zero value solid
+  if #solid == 0 then solid = { -1 } end
+  t:collide(w:_physics(), { solid = solid, layer = 1 })
+  t:pathing(w.grid, { costs = costs, default = 1, layer = 1 })
+end
+
+---Give the world a terrain (moon.terrain) of cols x rows cells: drawn under the entities, saved with
+---the world, solid types block bodies and every type sets the cost of `W.grid` (moon.path, for AI).
+---opts: cols, rows, tile (pixels, default 32), layers (extra data layers), fill = type name,
+---topology ("square8" default).
+function World:make_terrain(opts)
+  local tile = opts.tile or 32
+  local chunk_cells = opts.chunk or math.max(4, math.floor((self.space and select(2, self.space:config()) or 512) / tile))
+  -- kept for saves: a loaded world rebuilds the same grid
+  self._terrain_opts = { cols = opts.cols, rows = opts.rows, tile = tile, chunk = chunk_cells,
+    layers = opts.layers or 1, x = opts.x or 0, y = opts.y or 0, topology = opts.topology or "square8" }
+  self.terrain = moon.terrain.new({ cols = opts.cols, rows = opts.rows, tile = tile, chunk = chunk_cells,
+    layers = opts.layers or 1, x = opts.x, y = opts.y })
+  self.grid = moon.path.grid(opts.cols, opts.rows, { topology = opts.topology or "square8" })
+  if opts.fill then self.terrain:fill(0, 0, opts.cols, opts.rows, self:terrain_id(opts.fill)) end
+  define_terrain_types(self)
+  return self.terrain
+end
+
+---Re-read terrain types (after hot reload or new moon.world.terrain_type calls).
+function World:refresh_terrain_types()
+  if self.terrain then define_terrain_types(self) end
+end
+
+---The cell value of a terrain type name.
+function World:terrain_id(name)
+  local id = terrain_ids()[name]
+  if not id then error("world: unknown terrain type '" .. tostring(name) .. "'", 2) end
+  return id
+end
+
+---Terrain type name and definition at a world position (nil outside or on empty cells), and the cell.
+function World:terrain_at(x, y)
+  if not self.terrain then return nil end
+  local v, cx, cy = self.terrain:at(x, y)
+  local _, names = terrain_ids()
+  local name = names[v]
+  return name, name and M.terrain_types[name], cx, cy
+end
+
+---Change a terrain cell by type name (collision, pathing and drawing follow).
+function World:set_terrain(cx, cy, name, layer)
+  self.terrain:set(cx, cy, name and self:terrain_id(name) or 0, layer)
+end
+
+local function load_terrain(w, saved_names, bytes)
+  local t = w.terrain
+  t:restore(bytes)
+  if not saved_names then return end
+  local ids = terrain_ids()
+  local map, differs = {}, false
+  for key, name in pairs(saved_names) do
+    local num = tonumber(key)
+    local now = ids[name] or num
+    if now ~= num then differs = true end
+    map[num] = now
+  end
+  if not differs then return end
+  local cells = t:cells(1)
+  for i = 1, #cells do
+    local v = cells[i]
+    if v ~= 0 and map[v] then cells[i] = map[v] end
+  end
+  t:load(cells, 1)
 end
 
 -- ------------------------------------------------------------------ persistence
@@ -782,7 +1404,33 @@ function World:save()
   for _, e in ipairs(self.entities) do
     if not e._dead and not e.transient then list[#list + 1] = entity_data(e, "save") end
   end
-  return { next_id = self.next_id, tick = self.tick, entities = pack.copy(list) }
+  local out = { next_id = self.next_id, tick = self.tick, entities = pack.copy(list) }
+  if self._props then
+    local _, names = prop_ids()
+    out.props = { data = pack.base64(self._props:save()), kinds = pack.copy(names) }
+  end
+  if self.terrain then
+    local _, tnames = terrain_ids()
+    out.terrain = { data = pack.base64(self.terrain:save()), types = pack.copy(tnames), opts = pack.copy(self._terrain_opts) }
+  end
+  return out
+end
+
+-- props saved with another numbering of kinds: map their numbers to ours by name
+local function load_props(w, saved, bytes)
+  local store = w:props()
+  store:load(bytes)
+  local ids = prop_ids()
+  local map, differs = {}, false
+  for key, name in pairs(saved or {}) do
+    local num = tonumber(key) -- JSON saves turn sparse integer keys into strings
+    local now = ids[name]
+    if now and now ~= num then differs = true end
+    map[num] = now or num
+  end
+  if differs then store:remap(map) end
+  w._props_sig = nil
+  if not w.chunked then store:activate_all() end
 end
 
 ---Replace the world's entities with saved data (on_load(e) runs instead of on_spawn).
@@ -790,6 +1438,18 @@ function World:load(data)
   self:clear()
   self.next_id = data.next_id or 1
   self.tick = data.tick or 0
+  if data.props then
+    load_props(self, data.props.kinds, pack.unbase64(data.props.data))
+  elseif self._props then
+    self._props:clear()
+  end
+  if data.terrain then
+    local o = data.terrain.opts
+    local cur = self._terrain_opts
+    local same = cur and o and cur.cols == o.cols and cur.rows == o.rows and cur.tile == o.tile and cur.layers == o.layers
+    if not same then self:make_terrain(o) end
+    load_terrain(self, data.terrain.types, pack.unbase64(data.terrain.data))
+  end
   for _, d in ipairs(data.entities or {}) do
     local e = pack.copy(d)
     self.entities[#self.entities + 1] = e
@@ -799,6 +1459,7 @@ function World:load(data)
   end
   for _, e in ipairs(self.entities) do
     self:_refresh(e)
+    if self.space then self.space:add(e) end
     if e.on_load then e:on_load() end
   end
 end
@@ -807,25 +1468,40 @@ end
 function World:snapshot()
   local list = {}
   for i, e in ipairs(self.entities) do list[i] = entity_data(e) end
-  return pack.encode({ next_id = self.next_id, tick = self.tick, entities = list }, { skip = true })
+  local props = self._props and self._props:save() or nil
+  local terrain = self.terrain and self.terrain:save() or nil
+  return pack.encode({ next_id = self.next_id, tick = self.tick, entities = list, props = props, terrain = terrain }, { skip = true })
 end
 
 function World:restore(bytes)
   local data = pack.decode(bytes)
   self:clear()
   self.next_id, self.tick = data.next_id, data.tick
+  if data.props then
+    load_props(self, nil, data.props)
+  elseif self._props then
+    self._props:clear()
+  end
+  if data.terrain and self.terrain then load_terrain(self, nil, data.terrain) end
   for _, e in ipairs(data.entities) do
     self.entities[#self.entities + 1] = e
     self.by_id[e.id] = e
     prepare(self, e)
   end
-  for _, e in ipairs(self.entities) do self:_refresh(e) end
+  for _, e in ipairs(self.entities) do
+    self:_refresh(e)
+    if self.space then self.space:add(e) end
+  end
 end
 
 ---Stable hash of the whole world state (replays, desync checks).
 function World:hash()
   local list = {}
   for i, e in ipairs(self.entities) do list[i] = entity_data(e) end
+  if self._props or self.terrain then
+    return pack.hash({ self.next_id, self.tick, list, self._props and self._props:hash() or 0,
+      self.terrain and self.terrain:hash() or 0 }, { skip = true })
+  end
   return pack.hash({ self.next_id, self.tick, list }, { skip = true })
 end
 
@@ -837,6 +1513,12 @@ function World:clear()
     rawset(e, "_body", nil)
   end
   self.entities, self.by_id, self.queries, self.to_kill = {}, {}, {}, {}
+  if self.space then
+    self.space:clear()
+    self._n_active = 0
+    for k in pairs(self._active) do self._active[k] = nil end
+  end
+  self._draw_prev = nil
 end
 
 return M

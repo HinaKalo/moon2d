@@ -39,6 +39,9 @@ pub const Layer = struct {
     cells: []i32 = &.{},
     tiles: std.ArrayList(Tile) = .empty,
     entities: std.ArrayList(Json) = .empty,
+    /// tile indices sorted by (y, x), built on the first culled draw: a view draws only its rows
+    by_row: []u32 = &.{},
+    by_row_built: bool = false,
 };
 
 pub const Tileset = struct {
@@ -384,24 +387,67 @@ pub fn load(path: []const u8, level: ?[]const u8, level_idx: ?usize) !*MapData {
 }
 
 // ================================================================ drawing
-fn drawLayer(m: *MapData, layer: *const Layer, view: ?bind.Rect, tint: rl.Color) void {
+fn buildRows(m: *MapData, layer: *Layer) void {
+    layer.by_row_built = true;
+    const a = m.arena.allocator();
+    const idx = a.alloc(u32, layer.tiles.items.len) catch return;
+    for (idx, 0..) |*v, i| v.* = @intCast(i);
+    // stable: tiles stacked on one cell keep their order
+    std.mem.sort(u32, idx, layer, struct {
+        fn f(ly: *Layer, x: u32, y: u32) bool {
+            const ta = ly.tiles.items[x];
+            const tb = ly.tiles.items[y];
+            if (ta.dy != tb.dy) return ta.dy < tb.dy;
+            return ta.dx < tb.dx;
+        }
+    }.f);
+    layer.by_row = idx;
+}
+
+fn drawTile(m: *MapData, layer: *const Layer, t: Tile, view: ?bind.Rect, col: rl.Color) void {
+    if (t.tileset >= m.tilesets.items.len) return;
+    const ts = m.tilesets.items[t.tileset];
+    const slot = ts.slot orelse return;
+    const tw = if (m.format == .ldtk) layer.grid else ts.tile_w;
+    const th = if (m.format == .ldtk) layer.grid else ts.tile_h;
+    const x = t.dx + layer.ox;
+    const y = t.dy + layer.oy;
+    if (view) |v| {
+        if (x + tw < v.x or y + th < v.y or x > v.x + v.width or y > v.y + v.height) return;
+    }
+    const src: rl.Rectangle = .{ .x = t.sx, .y = t.sy, .width = tw, .height = th };
+    gfx.drawTex(gfx.tex(slot), src, x + (if (t.flip_x) tw else 0), y + (if (t.flip_y) th else 0), 0, if (t.flip_x) -1 else 1, if (t.flip_y) -1 else 1, 0, 0, col);
+}
+
+fn drawLayer(m: *MapData, layer: *Layer, view: ?bind.Rect, tint: rl.Color) void {
     if (layer.tiles.items.len == 0) return;
     var col = tint;
     col.a = @intFromFloat(@as(f32, @floatFromInt(col.a)) * std.math.clamp(layer.opacity, 0, 1));
-    for (layer.tiles.items) |t| {
-        if (t.tileset >= m.tilesets.items.len) continue;
-        const ts = m.tilesets.items[t.tileset];
-        const slot = ts.slot orelse continue;
-        const tw = if (m.format == .ldtk) layer.grid else ts.tile_w;
-        const th = if (m.format == .ldtk) layer.grid else ts.tile_h;
-        const x = t.dx + layer.ox;
-        const y = t.dy + layer.oy;
-        if (view) |v| {
-            if (x + tw < v.x or y + th < v.y or x > v.x + v.width or y > v.y + v.height) continue;
+    if (view) |v| {
+        // only the rows that can reach the view (a tile is at most a few grid cells tall)
+        if (!layer.by_row_built) buildRows(m, layer);
+        if (layer.by_row.len == layer.tiles.items.len) {
+            const reach = @max(layer.grid, m.tile_h) * 4;
+            const y0 = v.y - layer.oy - reach;
+            const y1 = v.y + v.height - layer.oy;
+            const rows = layer.by_row;
+            // first tile with dy >= y0 (binary search)
+            var lo: usize = 0;
+            var hi: usize = rows.len;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                if (layer.tiles.items[rows[mid]].dy < y0) lo = mid + 1 else hi = mid;
+            }
+            var i = lo;
+            while (i < rows.len) : (i += 1) {
+                const t = layer.tiles.items[rows[i]];
+                if (t.dy > y1) break;
+                drawTile(m, layer, t, view, col);
+            }
+            return;
         }
-        const src: rl.Rectangle = .{ .x = t.sx, .y = t.sy, .width = tw, .height = th };
-        gfx.drawTex(gfx.tex(slot), src, x + (if (t.flip_x) tw else 0), y + (if (t.flip_y) th else 0), 0, if (t.flip_x) -1 else 1, if (t.flip_y) -1 else 1, 0, 0, col);
     }
+    for (layer.tiles.items) |t| drawTile(m, layer, t, view, col);
 }
 
 // ================================================================ Lua type

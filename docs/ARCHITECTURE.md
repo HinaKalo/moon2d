@@ -68,6 +68,35 @@ Drop `src/runtime/moon/thing.lua` (return a table) and add it to `src/runtime/in
 available as `moon.thing` (lazy) or `require("moon.thing")`. Games override a runtime module by
 shipping `moon/thing.lua` themselves — game files are searched first.
 
+## Large worlds
+
+`src/modules/space.zig` indexes entity tables by id in a bucket grid and in chunks. Each tick of a
+chunked world:
+
+1. `space:sync` re-reads positions.
+2. `space:step` decides who is awake: within `radius` chunks of an anchor entity or point. It
+   fills reusable Lua arrays with the awake, woken and sleeping entities, in id order.
+3. `world.lua` runs the transitions, then iterates only the awake list.
+
+`src/modules/props.zig` keeps static objects as fixed-size records in chunk buckets:
+
+- a free list with generation-checked ids;
+- a binary heap of due ticks;
+- physics bodies registered only for the active chunks (`activate`, driven by
+  `space:signature()`).
+
+Drawing collects the visible props sorted by (y, id). `World:draw` calls `draw_until(y)` before
+each world-layer entity, so props and entities interleave without a Lua table per prop.
+
+`src/modules/terrain.zig` stores u16 cells per layer and caches a quad list per chunk. It rebuilds
+the list (base variant by a position hash, then the edge and corner overlays of higher-priority
+neighbours) only when the chunk or a neighbouring cell changes. `set` writes through to the
+physics tile grid (`WorldData.setCell`) and to the path grid's costs.
+
+`src/modules/gen.zig` uses only an integer PRNG, Perlin noise and arithmetic (no trigonometry), so
+generated worlds are bit-identical everywhere. Props and terrain save as explicit little-endian
+bytes. Their hashes are part of `world:hash()`.
+
 ## Files and saves
 
 `src/core/vfs.zig`: ordered mounts (directories, `.pak` archives, a pak appended to the executable);

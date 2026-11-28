@@ -36,9 +36,11 @@ pub const lua_api = .{
     .log = logMsg,
     .log_lines = logLines,
     .identity = identity,
+    .native_times = nativeTimes,
 };
 
 pub const lua_docs = .{
+    .native_times = .{ "", "{prepare: number, present: number, after: number}", "Milliseconds the engine spent outside Lua in the last frame: hot reload and input (prepare), GPU submit and vsync (present), audio and screenshots (after)." },
     .time = .{ "", "number", "Seconds since start (advances in fixed ticks; deterministic)." },
     .dt = .{ "", "number", "Duration of the last rendered frame in seconds." },
     .tick_dt = .{ "", "number", "Fixed tick duration in seconds (1/tick_rate)." },
@@ -115,6 +117,9 @@ fn args(l: *c.State) bind.Pushed {
 }
 fn memory(l: *c.State) f64 {
     return vm.memoryKb(l);
+}
+fn nativeTimes() engine.NativeTimes {
+    return engine.native_times;
 }
 fn clock() f64 {
     const ts = std.Io.Timestamp.now(engine.io, .awake);

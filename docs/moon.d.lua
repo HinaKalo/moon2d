@@ -22,6 +22,10 @@ moon = {}
 ---@class moon.sys
 moon.sys = {}
 
+---Milliseconds the engine spent outside Lua in the last frame: hot reload and input (prepare), GPU submit and vsync (present), audio and screenshots (after).
+---@return {prepare: number, present: number, after: number}
+function moon.sys.native_times() end
+
 ---Seconds since start (advances in fixed ticks; deterministic).
 ---@return number
 function moon.sys.time() end
@@ -143,6 +147,16 @@ function moon.gfx.image(path, opts) end
 ---@param rgba? string|fun(x: integer, y: integer): color
 ---@return moon.Image
 function moon.gfx.new_image(w, h, rgba) end
+
+---Sprites drawn in the last frame and how often the texture changed between them (each change splits a GPU batch; atlases keep it low).
+---@return integer, integer
+function moon.gfx.frame_stats() end
+
+---Pack images into one texture (shelf packing, tallest first) so sprites from all of them draw in one batch. Returns the atlas and where each input image landed (same order). The same images give the same layout everywhere (the pixels are copied only where there is a GPU).
+---@param images moon.Image[]
+---@param opts? {padding?: integer, max_width?: integer}
+---@return moon.Image, {x: integer, y: integer, w: integer, h: integer}[]
+function moon.gfx.atlas(images, opts) end
 
 ---Load an .aseprite/.ase file directly: visible layers composited into a sprite sheet image, frame rectangles and durations (seconds), tags (1-based frames; direction forward|reverse|pingpong|pingpong_reverse) and slices (first key; 9-slice center and pivot).
 ---@param path string
@@ -497,6 +511,34 @@ function Shader:has(name) end
 
 ---@class moon.Batch
 local Batch = {}
+
+---Change the source rectangle of a sprite (animation frames).
+---@param i integer
+---@param qx number
+---@param qy number
+---@param qw number
+---@param qh number
+function Batch:set_quad(i, qx, qy, qw, qh) end
+
+---Change the tint of one sprite.
+---@param i integer
+---@param c color
+function Batch:set_tint(i, c) end
+
+---Remove a sprite by moving the last one into its place; returns the index that moved (0 if none).
+---@param i integer
+---@return integer
+function Batch:remove(i) end
+
+---Draw only sprites whose position lies within the rectangle grown by their size (camera culling); returns how many were drawn.
+---@param x number
+---@param y number
+---@param w number
+---@param h number
+---@param ox? number
+---@param oy? number
+---@return integer
+function Batch:draw_view(x, y, w, h, ox, oy) end
 
 ---Add a sprite using the whole image; returns its index.
 ---@param x number
@@ -965,7 +1007,7 @@ moon.json = {}
 ---@return string
 function moon.json.encode(value, pretty) end
 
----Decode JSON. Raises an error with the position on invalid input.
+---Decode JSON. Object keys that spell an integer ("12", "-3") become integer keys, so tables with gaps round-trip. Raises an error with the position on invalid input.
 ---@param text string
 ---@return any
 function moon.json.decode(text) end
@@ -1227,6 +1269,405 @@ function World:count() end
 
 ---Outline bodies and solid tiles (solid = red, actor = green, trigger = yellow).
 function World:debug_draw() end
+
+---@class moon.space
+moon.space = {}
+
+---Create a spatial index: query buckets of `cell` pixels (default 128), activity chunks of `chunk` pixels (default 512) and an active radius in chunks (default 2).
+---@param opts? {cell?: number, chunk?: number, radius?: integer}
+---@return moon.Space
+function moon.space.new(opts) end
+
+---@class moon.Space
+local Space = {}
+
+---Index an entity table (reads id, x, y, always_active, anchor, draw_always, slept). Adding an id again updates it.
+---@param e table
+function Space:add(e) end
+
+---Re-read an entity's position (and flags) after a teleport.
+---@param e table
+function Space:update(e) end
+
+---Forget an entity; false when it was not indexed.
+---@param id integer
+---@return boolean
+function Space:remove(id) end
+
+---The id is indexed.
+---@param id integer
+---@return boolean
+function Space:has(id) end
+
+---Re-read the positions of entities list[1..n] (default #list) in one call.
+---@param list table
+---@param n? integer
+function Space:sync(list, n) end
+
+---Decide which entities are awake. Fills `active` with the awake entities (by id), `woke` with those that just woke and `slept` with those that just fell asleep; returns the three counts. Entries past each count are set to nil.
+---@param active table
+---@param woke table
+---@param slept table
+---@return integer, integer, integer
+function Space:step(active, woke, slept) end
+
+---Entities whose position is inside the rectangle, by id, into `out` (rest cleared); always = true also includes draw_always entities. Returns the count.
+---@param x number
+---@param y number
+---@param w number
+---@param h number
+---@param out table
+---@param always? boolean
+---@return integer
+function Space:rect(x, y, w, h, out, always) end
+
+---Entities within distance r, nearest first (ties by id), into `out`. Returns the count.
+---@param x number
+---@param y number
+---@param r number
+---@param out table
+---@return integer
+function Space:circle(x, y, r, out) end
+
+---Extra anchor positions {x1, y1, x2, y2, ...} (cameras). Takes effect at the next step.
+---@param points number[]
+function Space:set_points(points) end
+
+---Whether the chunk containing this position was awake at the last step.
+---@param x number
+---@param y number
+---@return boolean
+function Space:is_active(x, y) end
+
+---Chunk coordinates of a position.
+---@param x number
+---@param y number
+---@return integer, integer
+function Space:chunk_of(x, y) end
+
+---Awake chunks as {cx1, cy1, cx2, cy2, ...} (empty when there are no anchors, meaning everything is awake).
+---@return integer[]
+function Space:active_chunks() end
+
+---Indexed position of an entity.
+---@param id integer
+---@return number?, number?
+function Space:pos(id) end
+
+---Number of indexed entities.
+---@return integer
+function Space:count() end
+
+---Forget every entity.
+function Space:clear() end
+
+---cell size, chunk size, active radius (chunks).
+---@return number, number, integer
+function Space:config() end
+
+---Hash of the anchor chunks of the last step: changes exactly when the set of awake chunks changes.
+---@return integer
+function Space:signature() end
+
+---@class moon.props
+moon.props = {}
+
+---Create a prop store with chunks of `chunk` pixels (default 512; use the world's chunk size).
+---@param opts? {chunk?: number}
+---@return moon.Props
+function moon.props.new(opts) end
+
+---@class moon.Props
+local Props = {}
+
+---Define a prop kind (0..4095). Frames are stage-major: frame = stage * variants + variant (wrapping). Default origin: bottom center. `body` makes the prop solid (registered while its chunk is active).
+---@param kind integer
+---@param def {image?: moon.Image, frames?: {x: number, y: number, w: number, h: number, ox?: number, oy?: number}[], variants?: integer, color?: color, scale?: number, body?: {w: number, h: number, ox?: number, oy?: number, layer?: integer}, hp?: integer}
+function Props:kind(kind, def) end
+
+---Place a prop with its feet at (x, y); returns its id.
+---@param kind integer
+---@param x number
+---@param y number
+---@param opts? {variant?: integer, stage?: integer, hp?: integer, data?: integer, due?: integer}
+---@return integer
+function Props:add(kind, x, y, opts) end
+
+---Remove a prop; false when the id is stale.
+---@param id integer
+---@return boolean
+function Props:remove(id) end
+
+---The id refers to a live prop.
+---@param id integer
+---@return boolean
+function Props:has(id) end
+
+---A prop's fields, or nil when the id is stale.
+---@param id integer
+---@return {id: integer, kind: integer, x: number, y: number, variant: integer, stage: integer, hp: integer, data: integer, due: integer}?
+function Props:get(id) end
+
+---Change a prop. `due` (a tick, 0 = none) schedules it for take_due.
+---@param id integer
+---@param fields {x?: number, y?: number, variant?: integer, stage?: integer, hp?: integer, data?: integer, due?: integer, kind?: integer}
+function Props:set(id, fields) end
+
+---Subtract hp (not below 0); returns what is left (-1 for a stale id).
+---@param id integer
+---@param amount integer
+---@return integer
+function Props:hit(id, amount) end
+
+---Ids of props within r, nearest first (ties by id).
+---@param x number
+---@param y number
+---@param r number
+---@param kind? integer
+---@return integer[]
+function Props:at(x, y, r, kind) end
+
+---Ids of props whose feet are inside the rectangle, by id.
+---@param x number
+---@param y number
+---@param w number
+---@param h number
+---@param kind? integer
+---@return integer[]
+function Props:rect(x, y, w, h, kind) end
+
+---Live props (of one kind).
+---@param kind? integer
+---@return integer
+function Props:count(kind) end
+
+---Use this physics world for solid props (bodies are added by activate).
+---@param world moon.World
+function Props:bind(world) end
+
+---Exactly these chunks {cx1, cy1, ...} have physics bodies for their solid props (pass world.space:active_chunks()).
+---@param chunks integer[]
+function Props:activate(chunks) end
+
+---Give every solid prop a physics body (worlds without chunks).
+function Props:activate_all() end
+
+---Change kind numbers of existing props (old -> new), e.g. after loading a save made with a different kind list.
+---@param map table<integer, integer>
+function Props:remap(map) end
+
+---The prop owning a physics body id (from a move hit).
+---@param body integer
+---@return integer?
+function Props:from_body(body) end
+
+---Props whose due tick is <= tick, earliest first; their due is reset to 0.
+---@param tick integer
+---@return integer[]
+function Props:take_due(tick) end
+
+---Collect the props inside a view rectangle, sorted by y then id, for draw_until/draw_rest. Returns how many.
+---@param x number
+---@param y number
+---@param w number
+---@param h number
+---@return integer
+function Props:begin_draw(x, y, w, h) end
+
+---Draw collected props with y <= the given y (interleave with entities sorted by y).
+---@param y number
+function Props:draw_until(y) end
+
+---Draw the remaining collected props.
+function Props:draw_rest() end
+
+---Props drawn since the last begin_draw.
+---@return integer
+function Props:drawn() end
+
+---All props as compact bytes (positions, state, timers; not kinds).
+---@return string
+function Props:save() end
+
+---Replace all props with saved bytes (kinds must be defined already).
+---@param bytes string
+function Props:load(bytes) end
+
+---Stable hash of every prop (same on every platform).
+---@return integer
+function Props:hash() end
+
+---Remove every prop.
+function Props:clear() end
+
+---Chunk coordinates of a position.
+---@param x number
+---@param y number
+---@return integer, integer
+function Props:chunk_of(x, y) end
+
+---@class moon.terrain
+moon.terrain = {}
+
+---Create a terrain of cols x rows cells of `tile` pixels (default 32), drawn in chunks of `chunk` cells (default 16), with `layers` layers of values (default 1, at most 8), placed at (x, y).
+---@param opts {cols: integer, rows: integer, tile?: number, chunk?: integer, layers?: integer, x?: number, y?: number}
+---@return moon.Terrain
+function moon.terrain.new(opts) end
+
+---@class moon.Terrain
+local Terrain = {}
+
+---Give a cell value a look. base: variants (picked per cell). edges/corners: 16 frames indexed by mask (list of 16, entry 1 = mask 0 unused), or {x, y} = a 4x4 grid of `frame`-sized tiles at that origin (row-major by mask). `frame` = source tile size (default: the terrain tile size). Higher priority types draw over lower ones.
+---@param value integer
+---@param def {image: moon.Image, base?: {x: number, y: number, w?: number, h?: number}[], edges?: {x: number, y: number}|{x: number, y: number, w?: number, h?: number}[], corners?: {x: number, y: number}|{x: number, y: number, w?: number, h?: number}[], priority?: integer, color?: color, frame?: integer}
+function Terrain:type(value, def) end
+
+---Cell value (0 outside).
+---@param cx integer
+---@param cy integer
+---@param layer? integer
+---@return integer
+function Terrain:get(cx, cy, layer) end
+
+---Change a cell (collision, pathing and drawing follow).
+---@param cx integer
+---@param cy integer
+---@param value integer
+---@param layer? integer
+function Terrain:set(cx, cy, value, layer) end
+
+---Set a rectangle of cells.
+---@param cx integer
+---@param cy integer
+---@param w integer
+---@param h integer
+---@param value integer
+---@param layer? integer
+function Terrain:fill(cx, cy, w, h, value, layer) end
+
+---Set every cell of a layer from a row-major list (cols*rows values).
+---@param cells integer[]
+---@param layer? integer
+function Terrain:load(cells, layer) end
+
+---Every cell of a layer, row-major.
+---@param layer? integer
+---@return integer[]
+function Terrain:cells(layer) end
+
+---Cell value at a world position, and its cell coordinates.
+---@param x number
+---@param y number
+---@param layer? integer
+---@return integer, integer, integer
+function Terrain:at(x, y, layer) end
+
+---Cell coordinates of a world position.
+---@param x number
+---@param y number
+---@return integer, integer
+function Terrain:cell_at(x, y) end
+
+---Columns and rows.
+---@return integer, integer
+function Terrain:size() end
+
+---Cell size in pixels.
+---@return number
+function Terrain:tile_size() end
+
+---Width and height in pixels.
+---@return number, number
+function Terrain:pixel_size() end
+
+---Drive the physics world's tile grid from a layer (solid values; default: every non-zero value).
+---@param world moon.World
+---@param opts? {solid?: integer[], oneway?: integer[], layer?: integer, physics_layer?: integer}
+function Terrain:collide(world, opts) end
+
+---Drive a path grid of the same size: cost per cell value (0 = wall; values not listed cost `default`, 1).
+---@param grid moon.Grid
+---@param opts? {costs?: table<integer, number>, default?: number, layer?: integer}
+function Terrain:pathing(grid, opts) end
+
+---Draw layer 1 where it overlaps the rectangle (the camera view); returns the number of tiles drawn.
+---@param x number
+---@param y number
+---@param w number
+---@param h number
+---@return integer
+function Terrain:draw(x, y, w, h) end
+
+---Tiles drawn by the last draw.
+---@return integer
+function Terrain:drawn() end
+
+---How many cells have this value.
+---@param value integer
+---@param layer? integer
+---@return integer
+function Terrain:count(value, layer) end
+
+---One RGBA pixel per cell (cols*rows*4 bytes) from a value -> color table (missing: transparent): a minimap via gfx.new_image.
+---@param palette table<integer, color>
+---@param layer? integer
+---@return string
+function Terrain:rgba(palette, layer) end
+
+---Every layer as compact bytes.
+---@return string
+function Terrain:save() end
+
+---Load bytes from save (same size and layer count).
+---@param bytes string
+function Terrain:restore(bytes) end
+
+---Stable hash of every layer.
+---@return integer
+function Terrain:hash() end
+
+---@class moon.gen
+moon.gen = {}
+
+---Fractal Perlin noise per cell, about -1..1 (scale = cells per noise unit, default 32). island > 0 subtracts a radial falloff (distance from the centre, 0 at the centre and `island` at the edge) so the map becomes an island.
+---@param cols integer
+---@param rows integer
+---@param opts? {seed?: integer, scale?: number, octaves?: integer, lacunarity?: number, gain?: number, island?: number}
+---@return number[]
+function moon.gen.noise_grid(cols, rows, opts) end
+
+---Poisson-disc points at least r apart inside the rectangle, as {x1, y1, x2, y2, ...} in generation order. k = tries per point (default 20), max = point cap.
+---@param w number
+---@param h number
+---@param r number
+---@param opts? {seed?: integer, x?: number, y?: number, k?: integer, max?: integer}
+---@return number[]
+function moon.gen.poisson(w, h, r, opts) end
+
+---For every cell, the 1-based index of the nearest seed {cx1, cy1, ...} (squared distance, ties to the lower index); cells where mask is 0 get 0.
+---@param cols integer
+---@param rows integer
+---@param seeds number[]
+---@param mask? integer[]
+---@return integer[]
+function moon.gen.voronoi(cols, rows, seeds, mask) end
+
+---Steps from every cell to the nearest cell equal to `value` (0 on them; -1 when unreachable or beyond max).
+---@param cols integer
+---@param rows integer
+---@param cells integer[]
+---@param value integer
+---@param opts? {diagonal?: boolean, max?: integer}
+---@return integer[]
+function moon.gen.distance(cols, rows, cells, value, opts) end
+
+---Connected areas of equal value: a 1-based label per cell, and the size of each label.
+---@param cols integer
+---@param rows integer
+---@param cells integer[]
+---@param opts? {diagonal?: boolean}
+---@return integer[], integer[]
+function moon.gen.regions(cols, rows, cells, opts) end
 
 ---@class moon.tilemap
 moon.tilemap = {}
@@ -1509,8 +1950,27 @@ function Lights:clear() end
 ---@param h number
 function Lights:occluder(x, y, w, h) end
 
----Remove all occluders (re-add moving ones every frame).
+---Remove all occluders added with occluder() (re-add moving ones every frame). Static occluders stay.
 function Lights:clear_occluders() end
+
+---Add a static occluder (walls, trees): kept until removed, and only the lights near it look at it. Returns its id.
+---@param x number
+---@param y number
+---@param w number
+---@param h number
+---@return integer
+function Lights:add_occluder(x, y, w, h) end
+
+---Remove a static occluder.
+---@param id integer
+function Lights:remove_occluder(id) end
+
+---Remove every static occluder.
+function Lights:clear_static() end
+
+---Per-frame and static occluders.
+---@return integer, integer
+function Lights:occluder_count() end
 
 ---Darkness color where no light reaches.
 ---@param c color
@@ -1564,6 +2024,16 @@ function moon.pack.diff(old, new) end
 ---@param diff table
 ---@return table
 function moon.pack.patch(target, diff) end
+
+---Standard base64 (with padding): binary data inside JSON saves and text protocols.
+---@param bytes string
+---@return string
+function moon.pack.base64(bytes) end
+
+---Decode standard base64. Raises on malformed input.
+---@param text string
+---@return string
+function moon.pack.unbase64(text) end
 
 ---@class moon.http
 moon.http = {}
@@ -1834,36 +2304,37 @@ moon.story = require("moon.story")
 moon.scene = require("moon.scene")
 moon.prefs = require("moon.prefs")
 moon.online = require("moon.online")
-moon.action = require("moon.action")
-moon.assets = require("moon.assets")
-moon.editor = require("moon.editor")
 moon.kit.td = require("moon.kit.td")
+moon.editor = require("moon.editor")
+moon.action = require("moon.action")
 moon.server = require("moon.server")
-moon.locale = require("moon.locale")
-moon.camera = require("moon.camera")
+moon.assets = require("moon.assets")
 moon.kit.ai = require("moon.kit.ai")
+moon.camera = require("moon.camera")
+moon.locale = require("moon.locale")
 moon.screens = require("moon.screens")
-moon.backend = require("moon.backend")
-moon.effects = require("moon.effects")
-moon.inspect = require("moon.inspect")
 moon.netplay = require("moon.netplay")
 moon.luadata = require("moon.luadata")
-moon.kit.loot = require("moon.kit.loot")
-moon.cutscene = require("moon.cutscene")
-moon.kit.shop = require("moon.kit.shop")
+moon.backend = require("moon.backend")
+moon.inspect = require("moon.inspect")
+moon.effects = require("moon.effects")
 moon.kit.dice = require("moon.kit.dice")
+moon.kit.shop = require("moon.kit.shop")
+moon.worldgen = require("moon.worldgen")
+moon.kit.loot = require("moon.kit.loot")
 moon.dialogue = require("moon.dialogue")
+moon.cutscene = require("moon.cutscene")
 moon.controls = require("moon.controls")
+moon.kit.turns = require("moon.kit.turns")
+moon.kit.waves = require("moon.kit.waves")
 moon.kit.stats = require("moon.kit.stats")
 moon.kit.cards = require("moon.kit.cards")
-moon.kit.waves = require("moon.kit.waves")
-moon.kit.turns = require("moon.kit.turns")
-moon.kit.combat = require("moon.kit.combat")
+moon.kit.wallet = require("moon.kit.wallet")
 moon.kit.ledger = require("moon.kit.ledger")
 moon.platformer = require("moon.platformer")
-moon.kit.wallet = require("moon.kit.wallet")
-moon.kit.status = require("moon.kit.status")
+moon.kit.combat = require("moon.kit.combat")
 moon.kit.quests = require("moon.kit.quests")
+moon.kit.status = require("moon.kit.status")
 moon.kit.tactics = require("moon.kit.tactics")
 moon.kit.crafting = require("moon.kit.crafting")
 moon.kit.progress = require("moon.kit.progress")

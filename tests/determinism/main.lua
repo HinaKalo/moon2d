@@ -6,9 +6,10 @@
 --
 -- It mixes everything gameplay code computes with: Lua math (the transcendental functions go through
 -- src/core/detmath.zig), easing curves, seeded random streams, swept AABB physics, path finding and
--- flow fields. A mismatch raises an error; both runners report it as a failure.
+-- flow fields, and a generated large world (moon.gen noise and Poisson discs, terrain, props, chunk
+-- sleeping and spatial queries). A mismatch raises an error; both runners report it as a failure.
 
-local EXPECTED = "288d0ecec4f818f5"
+local EXPECTED = "a75864a6f5ca7f14"
 
 local h = 0xcbf29ce484222325
 local function mix_bytes(s)
@@ -124,12 +125,61 @@ local function paths()
   end
 end
 
+local function large_world()
+  local W = moon.world
+  W.terrain_type("d_water", { id = 1, solid = true })
+  W.terrain_type("d_land", { id = 2 })
+  W.terrain_type("d_wood", { id = 3, cost = 2 })
+  W.prop_kind("d_tree", { id = 1, hp = 3, body = { w = 10, h = 6 }, becomes = "d_stump" })
+  W.prop_kind("d_stump", { id = 2, hp = 1, regrow = { after = 0.5, into = "d_tree" } })
+  W.prop_kind("d_bush", { id = 3, hp = 1 })
+  W.prefab("d_mob", {
+    body = { w = 8, h = 6 },
+    update = function(e, dt)
+      local t = e.world.tick * 0.05
+      e:move(moon.rng.noise(e.id * 0.37, t) * 60 * dt, moon.rng.noise(t, e.id * 0.41) * 60 * dt)
+    end,
+    on_wake = function(e, secs) e.slept_for = (e.slept_for or 0) + secs end,
+  })
+  W.prefab("d_hero", { anchor = true, body = { w = 10, h = 8 } })
+  local w = W.new({ chunk = 256, active_radius = 1 })
+  local r = moon.worldgen.generate(w, {
+    cols = 64, rows = 64, tile = 32, ocean = "d_water", regions = 6,
+    biomes = {
+      { name = "land", weight = 2, ground = "d_land", props = { { kind = "d_bush", spacing = 1.5, chance = 0.5 } } },
+      { name = "wood", weight = 2, ground = "d_wood", props = { { kind = "d_tree", spacing = 1.2 } } },
+    },
+  }, 1234)
+  mix(r.spawn.x); mix(r.spawn.y); mix(r.props)
+  local rng = moon.rng.new(77)
+  for _ = 1, 150 do
+    local x, y = rng:float(0, 64 * 32), rng:float(0, 64 * 32)
+    if w:terrain_at(x, y) ~= "d_water" then w:spawn("d_mob", { x = x, y = y }) end
+  end
+  local hero = w:spawn("d_hero", { x = r.spawn.x, y = r.spawn.y })
+  for tick = 1, 240 do
+    hero:set_pos(r.spawn.x + math.cos(tick * 0.03) * 500, r.spawn.y + math.sin(tick * 0.03) * 500)
+    w:update(1 / 60)
+    if tick % 40 == 0 then
+      local id = w:props_near(hero.x, hero.y, 400, "d_tree")[1]
+      if id then w:hit_prop(id, 5, hero) end
+    end
+  end
+  mix(w:hash())
+  mix(w._n_active)
+  for _, e in ipairs(w:near(hero.x, hero.y, 300)) do mix(e.id); mix(e.x); mix(e.y) end
+  for _, id in ipairs(w:props_near(hero.x, hero.y, 300)) do mix(id) end
+  local cells = w.terrain:cells()
+  local d = moon.gen.distance(64, 64, cells, 1)
+  for i = 1, #d, 37 do mix(d[i]) end
+end
+
 function moon.load()
   -- each part is hashed on its own too, so a mismatch points at the culprit
   local parts = {}
   local total = 0
   for _, part in ipairs({ { "math", lua_math }, { "easing", easing }, { "random", random },
-                          { "physics", physics }, { "paths", paths } }) do
+                          { "physics", physics }, { "paths", paths }, { "world", large_world } }) do
     h = 0xcbf29ce484222325
     part[2](parts)
     parts[#parts + 1] = string.format("%s=%016x", part[1], h)

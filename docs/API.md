@@ -10,6 +10,7 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 
 | function | params | returns | description |
 |---|---|---|---|
+| `native_times` | `` | `{prepare: number, present: number, after: number}` | Milliseconds the engine spent outside Lua in the last frame: hot reload and input (prepare), GPU submit and vsync (present), audio and screenshots (after). |
 | `time` | `` | `number` | Seconds since start (advances in fixed ticks; deterministic). |
 | `dt` | `` | `number` | Duration of the last rendered frame in seconds. |
 | `tick_dt` | `` | `number` | Fixed tick duration in seconds (1/tick_rate). |
@@ -43,6 +44,8 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 |---|---|---|---|
 | `image` | `path: string, opts?: {filter?: 'nearest'\|'linear'}` | `moon.Image` | Load an image (cached by path, hot-reloaded on change). |
 | `new_image` | `w: integer, h: integer, rgba?: string\|fun(x: integer, y: integer): color` | `moon.Image` | Create an image from raw RGBA bytes or a per-pixel function. |
+| `frame_stats` | `` | `integer, integer` | Sprites drawn in the last frame and how often the texture changed between them (each change splits a GPU batch; atlases keep it low). |
+| `atlas` | `images: moon.Image[], opts?: {padding?: integer, max_width?: integer}` | `moon.Image, {x: integer, y: integer, w: integer, h: integer}[]` | Pack images into one texture (shelf packing, tallest first) so sprites from all of them draw in one batch. Returns the atlas and where each input image landed (same order). The same images give the same layout everywhere (the pixels are copied only where there is a GPU). |
 | `aseprite` | `path: string` | `{image: moon.Image, width: integer, height: integer, frames: {x: integer, y: integer, w: integer, h: integer, duration: number}[], tags: {name: string, from: integer, to: integer, direction: string, ['repeat']: integer}[], slices: {name: string, x: integer, y: integer, w: integer, h: integer, center?: integer[], pivot?: integer[]}[]}` | Load an .aseprite/.ase file directly: visible layers composited into a sprite sheet image, frame rectangles and durations (seconds), tags (1-based frames; direction forward\|reverse\|pingpong\|pingpong_reverse) and slices (first key; 9-slice center and pivot). |
 | `canvas` | `w: integer, h: integer, opts?: {filter?: 'nearest'\|'linear'}` | `moon.Canvas` | Create an off-screen render target. |
 | `shader` | `source: string` | `moon.Shader` | Create a pixel shader. Write `vec4 effect(vec4 color, sampler2D tex, vec2 uv, vec2 px)`; full GLSL (with #version) is used as is. Uniforms moon_time and moon_resolution are provided. |
@@ -126,6 +129,10 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 
 | method | params | returns | description |
 |---|---|---|---|
+| `:set_quad` | `i: integer, qx: number, qy: number, qw: number, qh: number` | `` | Change the source rectangle of a sprite (animation frames). |
+| `:set_tint` | `i: integer, c: color` | `` | Change the tint of one sprite. |
+| `:remove` | `i: integer` | `integer` | Remove a sprite by moving the last one into its place; returns the index that moved (0 if none). |
+| `:draw_view` | `x: number, y: number, w: number, h: number, ox?: number, oy?: number` | `integer` | Draw only sprites whose position lies within the rectangle grown by their size (camera culling); returns how many were drawn. |
 | `:add` | `x: number, y: number, r?: number, sx?: number, sy?: number, ox?: number, oy?: number` | `integer` | Add a sprite using the whole image; returns its index. |
 | `:add_quad` | `qx: number, qy: number, qw: number, qh: number, x: number, y: number, r?: number, sx?: number, sy?: number, ox?: number, oy?: number` | `integer` | Add a sub-rectangle sprite; returns its index. |
 | `:set` | `i: integer, x: number, y: number, r?: number, sx?: number, sy?: number` | `` | Move/transform an existing sprite. |
@@ -253,7 +260,7 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | function | params | returns | description |
 |---|---|---|---|
 | `encode` | `value: any, pretty?: boolean` | `string` | Encode tables/strings/numbers/booleans. Tables with keys 1..n become arrays; empty tables become {}. |
-| `decode` | `text: string` | `any` | Decode JSON. Raises an error with the position on invalid input. |
+| `decode` | `text: string` | `any` | Decode JSON. Object keys that spell an integer ("12", "-3") become integer keys, so tables with gaps round-trip. Raises an error with the position on invalid input. |
 | `read` | `path: string` | `any` | Read and decode a JSON game file. |
 
 ## moon.rng
@@ -315,6 +322,111 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `:tile_at` | `x: number, y: number` | `integer, integer, integer` | Cell value at a world position, and its cell coordinates. |
 | `:count` | `` | `integer` | Number of live bodies. |
 | `:debug_draw` | `` | `` | Outline bodies and solid tiles (solid = red, actor = green, trigger = yellow). |
+
+## moon.space
+
+| function | params | returns | description |
+|---|---|---|---|
+| `new` | `opts?: {cell?: number, chunk?: number, radius?: integer}` | `moon.Space` | Create a spatial index: query buckets of `cell` pixels (default 128), activity chunks of `chunk` pixels (default 512) and an active radius in chunks (default 2). |
+
+### moon.Space
+
+| method | params | returns | description |
+|---|---|---|---|
+| `:add` | `e: table` | `` | Index an entity table (reads id, x, y, always_active, anchor, draw_always, slept). Adding an id again updates it. |
+| `:update` | `e: table` | `` | Re-read an entity's position (and flags) after a teleport. |
+| `:remove` | `id: integer` | `boolean` | Forget an entity; false when it was not indexed. |
+| `:has` | `id: integer` | `boolean` | The id is indexed. |
+| `:sync` | `list: table, n?: integer` | `` | Re-read the positions of entities list[1..n] (default #list) in one call. |
+| `:step` | `active: table, woke: table, slept: table` | `integer, integer, integer` | Decide which entities are awake. Fills `active` with the awake entities (by id), `woke` with those that just woke and `slept` with those that just fell asleep; returns the three counts. Entries past each count are set to nil. |
+| `:rect` | `x: number, y: number, w: number, h: number, out: table, always?: boolean` | `integer` | Entities whose position is inside the rectangle, by id, into `out` (rest cleared); always = true also includes draw_always entities. Returns the count. |
+| `:circle` | `x: number, y: number, r: number, out: table` | `integer` | Entities within distance r, nearest first (ties by id), into `out`. Returns the count. |
+| `:set_points` | `points: number[]` | `` | Extra anchor positions {x1, y1, x2, y2, ...} (cameras). Takes effect at the next step. |
+| `:is_active` | `x: number, y: number` | `boolean` | Whether the chunk containing this position was awake at the last step. |
+| `:chunk_of` | `x: number, y: number` | `integer, integer` | Chunk coordinates of a position. |
+| `:active_chunks` | `` | `integer[]` | Awake chunks as {cx1, cy1, cx2, cy2, ...} (empty when there are no anchors, meaning everything is awake). |
+| `:pos` | `id: integer` | `number?, number?` | Indexed position of an entity. |
+| `:count` | `` | `integer` | Number of indexed entities. |
+| `:clear` | `` | `` | Forget every entity. |
+| `:config` | `` | `number, number, integer` | cell size, chunk size, active radius (chunks). |
+| `:signature` | `` | `integer` | Hash of the anchor chunks of the last step: changes exactly when the set of awake chunks changes. |
+
+## moon.props
+
+| function | params | returns | description |
+|---|---|---|---|
+| `new` | `opts?: {chunk?: number}` | `moon.Props` | Create a prop store with chunks of `chunk` pixels (default 512; use the world's chunk size). |
+
+### moon.Props
+
+| method | params | returns | description |
+|---|---|---|---|
+| `:kind` | `kind: integer, def: {image?: moon.Image, frames?: {x: number, y: number, w: number, h: number, ox?: number, oy?: number}[], variants?: integer, color?: color, scale?: number, body?: {w: number, h: number, ox?: number, oy?: number, layer?: integer}, hp?: integer}` | `` | Define a prop kind (0..4095). Frames are stage-major: frame = stage * variants + variant (wrapping). Default origin: bottom center. `body` makes the prop solid (registered while its chunk is active). |
+| `:add` | `kind: integer, x: number, y: number, opts?: {variant?: integer, stage?: integer, hp?: integer, data?: integer, due?: integer}` | `integer` | Place a prop with its feet at (x, y); returns its id. |
+| `:remove` | `id: integer` | `boolean` | Remove a prop; false when the id is stale. |
+| `:has` | `id: integer` | `boolean` | The id refers to a live prop. |
+| `:get` | `id: integer` | `{id: integer, kind: integer, x: number, y: number, variant: integer, stage: integer, hp: integer, data: integer, due: integer}?` | A prop's fields, or nil when the id is stale. |
+| `:set` | `id: integer, fields: {x?: number, y?: number, variant?: integer, stage?: integer, hp?: integer, data?: integer, due?: integer, kind?: integer}` | `` | Change a prop. `due` (a tick, 0 = none) schedules it for take_due. |
+| `:hit` | `id: integer, amount: integer` | `integer` | Subtract hp (not below 0); returns what is left (-1 for a stale id). |
+| `:at` | `x: number, y: number, r: number, kind?: integer` | `integer[]` | Ids of props within r, nearest first (ties by id). |
+| `:rect` | `x: number, y: number, w: number, h: number, kind?: integer` | `integer[]` | Ids of props whose feet are inside the rectangle, by id. |
+| `:count` | `kind?: integer` | `integer` | Live props (of one kind). |
+| `:bind` | `world: moon.World` | `` | Use this physics world for solid props (bodies are added by activate). |
+| `:activate` | `chunks: integer[]` | `` | Exactly these chunks {cx1, cy1, ...} have physics bodies for their solid props (pass world.space:active_chunks()). |
+| `:activate_all` | `` | `` | Give every solid prop a physics body (worlds without chunks). |
+| `:remap` | `map: table<integer, integer>` | `` | Change kind numbers of existing props (old -> new), e.g. after loading a save made with a different kind list. |
+| `:from_body` | `body: integer` | `integer?` | The prop owning a physics body id (from a move hit). |
+| `:take_due` | `tick: integer` | `integer[]` | Props whose due tick is <= tick, earliest first; their due is reset to 0. |
+| `:begin_draw` | `x: number, y: number, w: number, h: number` | `integer` | Collect the props inside a view rectangle, sorted by y then id, for draw_until/draw_rest. Returns how many. |
+| `:draw_until` | `y: number` | `` | Draw collected props with y <= the given y (interleave with entities sorted by y). |
+| `:draw_rest` | `` | `` | Draw the remaining collected props. |
+| `:drawn` | `` | `integer` | Props drawn since the last begin_draw. |
+| `:save` | `` | `string` | All props as compact bytes (positions, state, timers; not kinds). |
+| `:load` | `bytes: string` | `` | Replace all props with saved bytes (kinds must be defined already). |
+| `:hash` | `` | `integer` | Stable hash of every prop (same on every platform). |
+| `:clear` | `` | `` | Remove every prop. |
+| `:chunk_of` | `x: number, y: number` | `integer, integer` | Chunk coordinates of a position. |
+
+## moon.terrain
+
+| function | params | returns | description |
+|---|---|---|---|
+| `new` | `opts: {cols: integer, rows: integer, tile?: number, chunk?: integer, layers?: integer, x?: number, y?: number}` | `moon.Terrain` | Create a terrain of cols x rows cells of `tile` pixels (default 32), drawn in chunks of `chunk` cells (default 16), with `layers` layers of values (default 1, at most 8), placed at (x, y). |
+
+### moon.Terrain
+
+| method | params | returns | description |
+|---|---|---|---|
+| `:type` | `value: integer, def: {image: moon.Image, base?: {x: number, y: number, w?: number, h?: number}[], edges?: {x: number, y: number}\|{x: number, y: number, w?: number, h?: number}[], corners?: {x: number, y: number}\|{x: number, y: number, w?: number, h?: number}[], priority?: integer, color?: color, frame?: integer}` | `` | Give a cell value a look. base: variants (picked per cell). edges/corners: 16 frames indexed by mask (list of 16, entry 1 = mask 0 unused), or {x, y} = a 4x4 grid of `frame`-sized tiles at that origin (row-major by mask). `frame` = source tile size (default: the terrain tile size). Higher priority types draw over lower ones. |
+| `:get` | `cx: integer, cy: integer, layer?: integer` | `integer` | Cell value (0 outside). |
+| `:set` | `cx: integer, cy: integer, value: integer, layer?: integer` | `` | Change a cell (collision, pathing and drawing follow). |
+| `:fill` | `cx: integer, cy: integer, w: integer, h: integer, value: integer, layer?: integer` | `` | Set a rectangle of cells. |
+| `:load` | `cells: integer[], layer?: integer` | `` | Set every cell of a layer from a row-major list (cols*rows values). |
+| `:cells` | `layer?: integer` | `integer[]` | Every cell of a layer, row-major. |
+| `:at` | `x: number, y: number, layer?: integer` | `integer, integer, integer` | Cell value at a world position, and its cell coordinates. |
+| `:cell_at` | `x: number, y: number` | `integer, integer` | Cell coordinates of a world position. |
+| `:size` | `` | `integer, integer` | Columns and rows. |
+| `:tile_size` | `` | `number` | Cell size in pixels. |
+| `:pixel_size` | `` | `number, number` | Width and height in pixels. |
+| `:collide` | `world: moon.World, opts?: {solid?: integer[], oneway?: integer[], layer?: integer, physics_layer?: integer}` | `` | Drive the physics world's tile grid from a layer (solid values; default: every non-zero value). |
+| `:pathing` | `grid: moon.Grid, opts?: {costs?: table<integer, number>, default?: number, layer?: integer}` | `` | Drive a path grid of the same size: cost per cell value (0 = wall; values not listed cost `default`, 1). |
+| `:draw` | `x: number, y: number, w: number, h: number` | `integer` | Draw layer 1 where it overlaps the rectangle (the camera view); returns the number of tiles drawn. |
+| `:drawn` | `` | `integer` | Tiles drawn by the last draw. |
+| `:count` | `value: integer, layer?: integer` | `integer` | How many cells have this value. |
+| `:rgba` | `palette: table<integer, color>, layer?: integer` | `string` | One RGBA pixel per cell (cols*rows*4 bytes) from a value -> color table (missing: transparent): a minimap via gfx.new_image. |
+| `:save` | `` | `string` | Every layer as compact bytes. |
+| `:restore` | `bytes: string` | `` | Load bytes from save (same size and layer count). |
+| `:hash` | `` | `integer` | Stable hash of every layer. |
+
+## moon.gen
+
+| function | params | returns | description |
+|---|---|---|---|
+| `noise_grid` | `cols: integer, rows: integer, opts?: {seed?: integer, scale?: number, octaves?: integer, lacunarity?: number, gain?: number, island?: number}` | `number[]` | Fractal Perlin noise per cell, about -1..1 (scale = cells per noise unit, default 32). island > 0 subtracts a radial falloff (distance from the centre, 0 at the centre and `island` at the edge) so the map becomes an island. |
+| `poisson` | `w: number, h: number, r: number, opts?: {seed?: integer, x?: number, y?: number, k?: integer, max?: integer}` | `number[]` | Poisson-disc points at least r apart inside the rectangle, as {x1, y1, x2, y2, ...} in generation order. k = tries per point (default 20), max = point cap. |
+| `voronoi` | `cols: integer, rows: integer, seeds: number[], mask?: integer[]` | `integer[]` | For every cell, the 1-based index of the nearest seed {cx1, cy1, ...} (squared distance, ties to the lower index); cells where mask is 0 get 0. |
+| `distance` | `cols: integer, rows: integer, cells: integer[], value: integer, opts?: {diagonal?: boolean, max?: integer}` | `integer[]` | Steps from every cell to the nearest cell equal to `value` (0 on them; -1 when unreachable or beyond max). |
+| `regions` | `cols: integer, rows: integer, cells: integer[], opts?: {diagonal?: boolean}` | `integer[], integer[]` | Connected areas of equal value: a 1-based label per cell, and the size of each label. |
 
 ## moon.tilemap
 
@@ -405,7 +517,11 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `:remove` | `id: integer` | `` | Remove a light. |
 | `:clear` | `` | `` | Remove all lights. |
 | `:occluder` | `x: number, y: number, w: number, h: number` | `` | Add a rectangle that casts shadows (cleared with clear_occluders). |
-| `:clear_occluders` | `` | `` | Remove all occluders (re-add moving ones every frame). |
+| `:clear_occluders` | `` | `` | Remove all occluders added with occluder() (re-add moving ones every frame). Static occluders stay. |
+| `:add_occluder` | `x: number, y: number, w: number, h: number` | `integer` | Add a static occluder (walls, trees): kept until removed, and only the lights near it look at it. Returns its id. |
+| `:remove_occluder` | `id: integer` | `` | Remove a static occluder. |
+| `:clear_static` | `` | `` | Remove every static occluder. |
+| `:occluder_count` | `` | `integer, integer` | Per-frame and static occluders. |
 | `:set_ambient` | `c: color` | `` | Darkness color where no light reaches. |
 | `:draw` | `ox?: number, oy?: number, zoom?: number` | `` | Multiply the lighting over the current target. World point (x, y) maps to (x*zoom + ox, y*zoom + oy) — pass the camera's view (call outside the camera transform). |
 
@@ -420,6 +536,8 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `copy` | `value: any` | `any` | Deep copy of a table (metatables are kept, nested tables copied). Other values are returned as is. |
 | `diff` | `old: table, new: table` | `table?` | Changes that turn `old` into `new`: {set = {k = v}, del = {k...}, sub = {k = nested diff}}, or nil when equal. Values in `set` are shared with `new`. |
 | `patch` | `target: table, diff: table` | `table` | Apply a diff from `diff` to `target` in place (set values are copied) and return it. |
+| `base64` | `bytes: string` | `string` | Standard base64 (with padding): binary data inside JSON saves and text protocols. |
+| `unbase64` | `text: string` | `string` | Decode standard base64. Raises on malformed input. |
 
 ## moon.http
 
@@ -529,36 +647,37 @@ Loaded on first use as `moon.<name>`. Sources (usage notes at the top of each fi
 - `moon.scene`
 - `moon.prefs`
 - `moon.online`
-- `moon.action`
-- `moon.assets`
-- `moon.editor`
 - `moon.kit.td`
+- `moon.editor`
+- `moon.action`
 - `moon.server`
-- `moon.locale`
-- `moon.camera`
+- `moon.assets`
 - `moon.kit.ai`
+- `moon.camera`
+- `moon.locale`
 - `moon.screens`
-- `moon.backend`
-- `moon.effects`
-- `moon.inspect`
 - `moon.netplay`
 - `moon.luadata`
-- `moon.kit.loot`
-- `moon.cutscene`
-- `moon.kit.shop`
+- `moon.backend`
+- `moon.inspect`
+- `moon.effects`
 - `moon.kit.dice`
+- `moon.kit.shop`
+- `moon.worldgen`
+- `moon.kit.loot`
 - `moon.dialogue`
+- `moon.cutscene`
 - `moon.controls`
+- `moon.kit.turns`
+- `moon.kit.waves`
 - `moon.kit.stats`
 - `moon.kit.cards`
-- `moon.kit.waves`
-- `moon.kit.turns`
-- `moon.kit.combat`
+- `moon.kit.wallet`
 - `moon.kit.ledger`
 - `moon.platformer`
-- `moon.kit.wallet`
-- `moon.kit.status`
+- `moon.kit.combat`
 - `moon.kit.quests`
+- `moon.kit.status`
 - `moon.kit.tactics`
 - `moon.kit.crafting`
 - `moon.kit.progress`

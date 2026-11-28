@@ -81,6 +81,17 @@ pub var exit_code_request: u8 = 0;
 pub var server_stop: std.atomic.Value(u8) = .init(0);
 pub threadlocal var reload_requested: bool = false;
 
+/// Native time of the last frame outside Lua (milliseconds), for moon.prof: hot-reload polling and
+/// input, the GPU submit/present, and the after-frame hooks (audio streaming, screenshots).
+pub const NativeTimes = struct { prepare: f64 = 0, present: f64 = 0, after: f64 = 0 };
+pub var native_times: NativeTimes = .{};
+
+/// Monotonic clock in seconds.
+pub fn now() f64 {
+    const ts = std.Io.Timestamp.now(io, .awake);
+    return @as(f64, @floatFromInt(ts.nanoseconds)) / 1e9;
+}
+
 /// Command-line options that influence runtime behavior.
 pub const RunOptions = struct {
     game_path: []const u8 = ".",

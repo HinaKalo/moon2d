@@ -65,7 +65,7 @@ end
 
 local function load_map(world, path, opts)
   local map = moon.tilemap.load(path, opts.level)
-  local lv = setmetatable({ map = map, spawned = {}, path = path }, Level)
+  local lv = setmetatable({ map = map, spawned = {}, path = path, world = world }, Level)
   lv.width, lv.height = map:size()
   lv.tile = map:tile_size()
   -- collision from the first IntGrid layer (or the named one)
@@ -99,7 +99,7 @@ local function load_lua(world, spec, opts)
   local size = spec.tile or opts.tile or 16
   local legend = spec.legend or {}
   local rows = spec.map or {}
-  local lv = setmetatable({ spec = spec, spawned = {}, tile = size, blocks = {} }, Level)
+  local lv = setmetatable({ spec = spec, spawned = {}, tile = size, blocks = {}, world = world }, Level)
   local cols = 0
   for _, r in ipairs(rows) do cols = math.max(cols, utf8.len(r) or #r) end
   lv.width, lv.height = cols * size, #rows * size
@@ -172,19 +172,27 @@ function Level:draw(cam)
   end
   local g = moon.gfx
   local s = self.tile
+  local v = cam and cam:visible(s) or nil
   for _, b in ipairs(self.blocks) do
+    if v and (b.x + s < v.x or b.y + s < v.y or b.x > v.x + v.w or b.y > v.y + v.h) then goto continue end
     g.set_color(self.colors[b.ch] or (b.kind == "solid" and 0x3a4466ff or 0x5d6d9aff))
     if b.kind == "solid" then
       g.rect("fill", b.x, b.y, s, s)
     else
       g.rect("fill", b.x, b.y, s, math.max(2, s / 4))
     end
+    ::continue::
   end
   g.set_color("white")
 end
 
----Cell value at a world position (0 = empty).
+---Cell value at a world position (0 = empty). Reads the world's live collision grid, so cells
+---changed with physics:set_tile are seen here too.
 function Level:cell(x, y)
+  local w = self.world
+  if w and w.physics and self.collision then
+    return (w.physics:tile_at(x, y))
+  end
   local c = self.collision
   if not c then return 0 end
   local cx, cy = math.floor(x / c.size), math.floor(y / c.size)

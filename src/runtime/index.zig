@@ -72,6 +72,7 @@ const files = .{
     .{ "moon.util", @embedFile("moon/util.lua") },
     .{ "moon.vec", @embedFile("moon/vec.lua") },
     .{ "moon.world", @embedFile("moon/world.lua") },
+    .{ "moon.worldgen", @embedFile("moon/worldgen.lua") },
 };
 
 const map = blk: {

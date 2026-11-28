@@ -15,7 +15,8 @@
 -- every frame) loads them within a time budget and moon.assets.progress() reports 0..1, which is
 -- what the built-in loading screen shows. A missing key raises an error that names close matches.
 
-local M = { root = "assets", index = {}, cache = {}, queue = {}, queued = 0, done = 0, budget = 0.008 }
+-- generation changes whenever cached objects are dropped (entities cache resolved assets by it)
+local M = { root = "assets", index = {}, cache = {}, queue = {}, queued = 0, done = 0, budget = 0.008, generation = 0 }
 
 local kinds_by_ext = {
   png = "image", jpg = "image", jpeg = "image", bmp = "image", gif = "image", qoi = "image", tga = "image",
@@ -293,6 +294,9 @@ end
 function M.loading() return #M.queue > 0 end
 
 ---Drop cached objects (they reload on next use).
-function M.clear() M.cache = {} end
+function M.clear()
+  M.cache = {}
+  M.generation = M.generation + 1
+end
 
 return M

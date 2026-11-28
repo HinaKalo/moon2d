@@ -15,6 +15,10 @@ test {
     std.testing.refAllDecls(@import("modules/audio.zig"));
     std.testing.refAllDecls(@import("modules/rng.zig"));
     std.testing.refAllDecls(@import("modules/physics.zig"));
+    std.testing.refAllDecls(@import("modules/space.zig"));
+    std.testing.refAllDecls(@import("modules/props.zig"));
+    std.testing.refAllDecls(@import("modules/terrain.zig"));
+    std.testing.refAllDecls(@import("modules/gen.zig"));
     std.testing.refAllDecls(@import("modules/tilemap.zig"));
     std.testing.refAllDecls(@import("modules/path.zig"));
     std.testing.refAllDecls(@import("modules/fx.zig"));

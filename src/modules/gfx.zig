@@ -380,8 +380,16 @@ pub const Batch = struct {
         .clear = clear,
         .count = count,
         .draw = draw,
+        .set_quad = setQuad,
+        .set_tint = setTint,
+        .remove = remove,
+        .draw_view = drawView,
     };
     pub const lua_docs = .{
+        .set_quad = .{ "i: integer, qx: number, qy: number, qw: number, qh: number", "", "Change the source rectangle of a sprite (animation frames)." },
+        .set_tint = .{ "i: integer, c: color", "", "Change the tint of one sprite." },
+        .remove = .{ "i: integer", "integer", "Remove a sprite by moving the last one into its place; returns the index that moved (0 if none)." },
+        .draw_view = .{ "x: number, y: number, w: number, h: number, ox?: number, oy?: number", "integer", "Draw only sprites whose position lies within the rectangle grown by their size (camera culling); returns how many were drawn." },
         .add = .{ "x: number, y: number, r?: number, sx?: number, sy?: number, ox?: number, oy?: number", "integer", "Add a sprite using the whole image; returns its index." },
         .add_quad = .{ "qx: number, qy: number, qw: number, qh: number, x: number, y: number, r?: number, sx?: number, sy?: number, ox?: number, oy?: number", "integer", "Add a sub-rectangle sprite; returns its index." },
         .set = .{ "i: integer, x: number, y: number, r?: number, sx?: number, sy?: number", "", "Move/transform an existing sprite." },
@@ -429,6 +437,38 @@ pub const Batch = struct {
     }
     fn color(self: *Batch, col: Color) void {
         self.data.tint = col;
+    }
+    fn item(self: *Batch, i: i64) !*BatchItem {
+        if (i < 1 or i > self.data.items.items.len) return bind.fail("index {d} out of range", .{i});
+        return &self.data.items.items[@intCast(i - 1)];
+    }
+    fn setQuad(self: *Batch, i: i64, qx: f32, qy: f32, qw: f32, qh: f32) !void {
+        (try self.item(i)).src = .{ .x = qx, .y = qy, .width = qw, .height = qh };
+    }
+    fn setTint(self: *Batch, i: i64, col: Color) !void {
+        (try self.item(i)).col = col;
+    }
+    fn remove(self: *Batch, i: i64) !i64 {
+        _ = try self.item(i);
+        const last: i64 = @intCast(self.data.items.items.len);
+        _ = self.data.items.swapRemove(@intCast(i - 1));
+        return if (last == i) 0 else last;
+    }
+    fn drawView(self: *Batch, x: f32, y: f32, w: f32, h: f32, ox: ?f32, oy: ?f32) usize {
+        const dx = ox orelse 0;
+        const dy = oy orelse 0;
+        var n: usize = 0;
+        const can = engine.canDraw();
+        const t = tex(self.data.slot);
+        for (self.data.items.items) |it| {
+            const px = it.x + dx;
+            const py = it.y + dy;
+            const ext = @max(it.src.width * @abs(it.sx), it.src.height * @abs(it.sy));
+            if (px + ext < x or py + ext < y or px - ext > x + w or py - ext > y + h) continue;
+            n += 1;
+            if (can) drawTex(t, it.src, px, py, it.r, it.sx, it.sy, it.ox, it.oy, it.col);
+        }
+        return n;
     }
     fn clear(self: *Batch) void {
         self.data.items.clearRetainingCapacity();
@@ -577,7 +617,20 @@ fn sign(v: f32) f32 {
     return if (v < 0) -1 else 1;
 }
 
+// per-frame counters for moon.prof: sprites submitted and texture changes between them (each change
+// ends a GPU batch)
+var stat_sprites: u32 = 0;
+var stat_switches: u32 = 0;
+var stat_last_tex: u32 = 0;
+var last_sprites: u32 = 0;
+var last_switches: u32 = 0;
+
 pub fn drawTex(t: *const Tex, src_in: Rect, x: f32, y: f32, r: f32, sx: f32, sy: f32, ox: f32, oy: f32, col: Color) void {
+    stat_sprites += 1;
+    if (t.tex.id != stat_last_tex) {
+        stat_switches += 1;
+        stat_last_tex = t.tex.id;
+    }
     var src = src_in;
     const w = src.width * @abs(sx);
     const h = src.height * @abs(sy);
@@ -608,6 +661,8 @@ fn optNum(l: *c.State, idx: c_int, def: f32) f32 {
 pub const lua_api = .{
     .image = image,
     .new_image = newImage,
+    .atlas = atlas,
+    .frame_stats = frameStats,
     .aseprite = asepriteLoad,
     .canvas = canvas,
     .shader = shader,
@@ -664,6 +719,8 @@ pub const lua_api = .{
 pub const lua_docs = .{
     .image = .{ "path: string, opts?: {filter?: 'nearest'|'linear'}", "moon.Image", "Load an image (cached by path, hot-reloaded on change)." },
     .new_image = .{ "w: integer, h: integer, rgba?: string|fun(x: integer, y: integer): color", "moon.Image", "Create an image from raw RGBA bytes or a per-pixel function." },
+    .frame_stats = .{ "", "integer, integer", "Sprites drawn in the last frame and how often the texture changed between them (each change splits a GPU batch; atlases keep it low)." },
+    .atlas = .{ "images: moon.Image[], opts?: {padding?: integer, max_width?: integer}", "moon.Image, {x: integer, y: integer, w: integer, h: integer}[]", "Pack images into one texture (shelf packing, tallest first) so sprites from all of them draw in one batch. Returns the atlas and where each input image landed (same order). The same images give the same layout everywhere (the pixels are copied only where there is a GPU)." },
     .aseprite = .{ "path: string", "{image: moon.Image, width: integer, height: integer, frames: {x: integer, y: integer, w: integer, h: integer, duration: number}[], tags: {name: string, from: integer, to: integer, direction: string, ['repeat']: integer}[], slices: {name: string, x: integer, y: integer, w: integer, h: integer, center?: integer[], pivot?: integer[]}[]}", "Load an .aseprite/.ase file directly: visible layers composited into a sprite sheet image, frame rectangles and durations (seconds), tags (1-based frames; direction forward|reverse|pingpong|pingpong_reverse) and slices (first key; 9-slice center and pivot)." },
     .canvas = .{ "w: integer, h: integer, opts?: {filter?: 'nearest'|'linear'}", "moon.Canvas", "Create an off-screen render target." },
     .shader = .{ "source: string", "moon.Shader", "Create a pixel shader. Write `vec4 effect(vec4 color, sampler2D tex, vec2 uv, vec2 px)`; full GLSL (with #version) is used as is. Uniforms moon_time and moon_resolution are provided." },
@@ -855,6 +912,103 @@ fn newImage(l: *c.State, w: i32, h: i32, src: bind.Index) !Image {
     t.* = .{ .alive = true, .refs = 1, .filter = engine.conf.filter };
     try uploadImage(t, img);
     return .{ .slot = slot };
+}
+
+fn frameStats() struct { u32, u32 } {
+    return .{ last_sprites, last_switches };
+}
+
+const AtlasOpts = struct { padding: i32 = 1, max_width: i32 = 2048 };
+
+fn atlas(l: *c.State, list: bind.Table, opts: ?AtlasOpts) !bind.Pushed {
+    const o = opts orelse AtlasOpts{};
+    const pad = std.math.clamp(o.padding, 0, 64);
+    const n: usize = @intCast(c.lua_rawlen(l, list.idx));
+    if (n == 0) return bind.fail("atlas needs at least one image", .{});
+    const slots = try engine.gpa.alloc(u32, n);
+    defer engine.gpa.free(slots);
+    for (0..n) |i| {
+        _ = c.lua_rawgeti(l, list.idx, @intCast(i + 1));
+        const img = bind.testUser(l, Image, -1) orelse {
+            c.lua_pop(l, 1);
+            return bind.fail("atlas: entry {d} is not a moon.Image", .{i + 1});
+        };
+        slots[i] = img.slot;
+        c.lua_pop(l, 1);
+    }
+    // shelf packing, tallest first (ties: input order) for a layout that only depends on sizes
+    const order = try engine.gpa.alloc(usize, n);
+    defer engine.gpa.free(order);
+    for (order, 0..) |*v, i| v.* = i;
+    std.mem.sort(usize, order, slots, struct {
+        fn f(sl: []u32, a: usize, b: usize) bool {
+            const ha = tex(sl[a]).h;
+            const hb = tex(sl[b]).h;
+            if (ha != hb) return ha > hb;
+            return a < b;
+        }
+    }.f);
+    var widest: i32 = 0;
+    for (slots) |sl| widest = @max(widest, tex(sl).w + pad * 2);
+    const max_w = @max(widest, @min(16384, o.max_width));
+    const rects = try engine.gpa.alloc([4]i32, n);
+    defer engine.gpa.free(rects);
+    var x: i32 = pad;
+    var y: i32 = pad;
+    var shelf: i32 = 0;
+    var used_w: i32 = 0;
+    for (order) |i| {
+        const t = tex(slots[i]);
+        if (x + t.w + pad > max_w) {
+            x = pad;
+            y += shelf + pad;
+            shelf = 0;
+        }
+        rects[i] = .{ x, y, t.w, t.h };
+        x += t.w + pad;
+        used_w = @max(used_w, x);
+        shelf = @max(shelf, t.h);
+    }
+    const aw = used_w;
+    const ah = y + shelf + pad;
+    if (ah > 16384) return bind.fail("atlas: images do not fit in 16384 pixels", .{});
+    var dst = rl.genImageColor(aw, ah, rl.Color.blank);
+    defer rl.unloadImage(dst);
+    dst.format = .uncompressed_r8g8b8a8;
+    if (engine.canDraw()) {
+        const out: [*]u8 = @ptrCast(dst.data);
+        for (0..n) |i| {
+            const t = tex(slots[i]);
+            if (t.rt != null or t.tex.id == 0) continue;
+            var src = rl.loadImageFromTexture(t.tex) catch continue;
+            defer rl.unloadImage(src);
+            if (src.format != .uncompressed_r8g8b8a8) rl.imageFormat(&src, .uncompressed_r8g8b8a8);
+            const in: [*]const u8 = @ptrCast(src.data);
+            const r = rects[i];
+            var row: i32 = 0;
+            while (row < r[3]) : (row += 1) {
+                const so: usize = @intCast(row * src.width * 4);
+                const do: usize = @intCast(((r[1] + row) * aw + r[0]) * 4);
+                const len: usize = @intCast(r[2] * 4);
+                @memcpy(out[do .. do + len], in[so .. so + len]);
+            }
+        }
+    }
+    const slot = try allocSlot();
+    const t = tex(slot);
+    t.* = .{ .alive = true, .refs = 1, .filter = engine.conf.filter };
+    try uploadImage(t, dst);
+    _ = bind.pushUser(l, Image, .{ .slot = slot });
+    c.lua_createtable(l, @intCast(n), 0);
+    for (0..n) |i| {
+        c.lua_createtable(l, 0, 4);
+        bind.setInt(l, -1, "x", rects[i][0]);
+        bind.setInt(l, -1, "y", rects[i][1]);
+        bind.setInt(l, -1, "w", rects[i][2]);
+        bind.setInt(l, -1, "h", rects[i][3]);
+        c.lua_rawseti(l, -2, @intCast(i + 1));
+    }
+    return .{ .n = 2 };
 }
 
 fn canvas(w: i32, h: i32, opts: ?ImageOpts) !Canvas {
@@ -1677,6 +1831,11 @@ fn resetState() void {
 }
 
 pub fn beginFrame() void {
+    last_sprites = stat_sprites;
+    last_switches = stat_switches;
+    stat_sprites = 0;
+    stat_switches = 0;
+    stat_last_tex = 0;
     resetState();
     clearDeferredText();
     if (!engine.canDraw()) return;

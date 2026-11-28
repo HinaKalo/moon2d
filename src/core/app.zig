@@ -258,6 +258,7 @@ fn frameStep() void {
     engine.frame_dt = dt;
     engine.frame += 1;
 
+    const t_prepare = engine.now();
     pollHotReload(dt);
     if (engine.reload_requested) {
         engine.reload_requested = false;
@@ -265,6 +266,7 @@ fn frameStep() void {
     }
 
     input.frameBegin();
+    engine.native_times.prepare = (engine.now() - t_prepare) * 1000;
 
     if (state == .running) {
         if (engine.conf.tick_rate > 0) {
@@ -312,9 +314,13 @@ fn frameStep() void {
         if (state == .running) call("_overlay", &.{});
         gfx.endOverlay();
         if (state == .failed) drawErrorScreen();
+        const t_present = engine.now();
         rl.endDrawing();
+        engine.native_times.present = (engine.now() - t_present) * 1000;
     }
+    const t_after = engine.now();
     hooks.afterFrame(dt);
+    engine.native_times.after = (engine.now() - t_after) * 1000;
 
     if (engine.run_opts.frames) |limit| {
         if (engine.frame >= limit) engine.quit_requested = true;

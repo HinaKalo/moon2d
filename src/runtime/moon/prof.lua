@@ -74,6 +74,12 @@ function M.phase_end(name)
   cur[name] = (cur[name] or 0) + ms
   add_zone(name, ms, M["_" .. name])
   if name == "overlay" then
+    -- the engine's own share of the previous frame
+    local nt = moon.sys.native_times()
+    if nt.prepare > 0 then add_zone("native: input/reload", nt.prepare, now) end
+    if nt.present > 0 then add_zone("native: present/vsync", nt.present, now) end
+    if nt.after > 0 then add_zone("native: audio/after", nt.after, now) end
+    cur.native = nt.prepare + nt.present + nt.after
     cur.total = (now - frame_start) * 1000
     cur.lua_kb = collectgarbage("count")
     M.frames[#M.frames + 1] = cur
@@ -127,10 +133,20 @@ function M.draw()
   g.print(("frame %.2f ms   update %.2f  draw %.2f  overlay %.2f   Lua %.0f KB   (F4)"):format(
     last and last.total or 0, last and last.tick or 0, last and last.draw or 0, last and last.overlay or 0,
     collectgarbage("count")), x, y - 144, { size = 14 })
-  for i = 1, math.min(8, #names) do
+  for i = 1, math.min(7, #names) do
     local z = M.zones[names[i]]
     g.print(("%-24s avg %6.3f ms   max %6.3f"):format(names[i]:sub(1, 24), z.avg, z.max), x, y - 144 + i * 16, { size = 14 })
   end
+  -- counters: sprites and batch breaks, and the current world
+  local sprites, switches = g.frame_stats()
+  local line = ("sprites %d  tex switches %d"):format(sprites, switches)
+  local app = package.loaded["moon.app"]
+  local w = app and app.running and app.world and app.world()
+  if w then
+    line = line .. ("   entities %d  awake %s  drawn %d  props %d"):format(#w.entities,
+      w.chunked and tostring(w._n_active) or "all", w.drawn or 0, w.props_drawn or 0)
+  end
+  g.print(line, x, y - 144 + 8 * 16, { size = 14 })
   g.set_color("white")
 end
 

@@ -173,6 +173,10 @@ pub fn build(b: *std.Build) !void {
     const lantern_coop = b.addRunArtifact(exe);
     lantern_coop.addArgs(&.{ "serve", "examples/topdown_rpg", "--mount", "tests/lantern_coop", "--port", "7795", "--bots", "2", "--bot-frames", "6000", "--save-dir", ".moon-test-save/lantern-server" });
     test_step.dependOn(&lantern_coop.step);
+    // large worlds end to end: worldgen, props, terrain, chunk sleeping, saves (tests/survival_driver)
+    const survival_test = b.addRunArtifact(exe);
+    survival_test.addArgs(&.{ "examples/survival", "--mount", "tests/survival_driver", "--headless", "--frames", "3000", "--save-dir", ".moon-test-save/survival", "--", "play", "size", "120", "seed", "5" });
+    test_step.dependOn(&survival_test.step);
     // moon.kit end to end: the rpg template driven by tests/rpg_driver
     const rpg_test = b.addRunArtifact(exe);
     rpg_test.addArgs(&.{ "src/templates/rpg", "--mount", "tests/rpg_driver", "--headless", "--frames", "4000", "--save-dir", ".moon-test-save/rpg", "--", "play" });
@@ -227,6 +231,10 @@ pub fn build(b: *std.Build) !void {
     const types_cmd = b.addRunArtifact(exe);
     types_cmd.addArgs(&.{ "--gen-types", "docs" });
     b.step("docs", "Generate docs/moon.d.lua and docs/API.md").dependOn(&types_cmd.step);
+    // large-world budgets: 400x400 cells, 50k props, 3k creatures (use -Doptimize=ReleaseFast)
+    const bench_cmd = b.addRunArtifact(exe);
+    bench_cmd.addArgs(&.{ "tests/bench_world", "--headless", "--frames", "5", "--", "strict" });
+    b.step("bench", "Large-world benchmark with budgets (tests/bench_world; best with -Doptimize=ReleaseFast)").dependOn(&bench_cmd.step);
 
     const pack_name = b.option([]const u8, "pack-name", "File name of the packed executable (default game.exe)") orelse "game.exe";
     const pack_cmd = b.addRunArtifact(exe);

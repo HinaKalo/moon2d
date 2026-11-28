@@ -15,7 +15,7 @@ pub const lua_api = .{
 
 pub const lua_docs = .{
     .encode = .{ "value: any, pretty?: boolean", "string", "Encode tables/strings/numbers/booleans. Tables with keys 1..n become arrays; empty tables become {}." },
-    .decode = .{ "text: string", "any", "Decode JSON. Raises an error with the position on invalid input." },
+    .decode = .{ "text: string", "any", "Decode JSON. Object keys that spell an integer (\"12\", \"-3\") become integer keys, so tables with gaps round-trip. Raises an error with the position on invalid input." },
     .read = .{ "path: string", "any", "Read and decode a JSON game file." },
 };
 
@@ -210,6 +210,17 @@ fn pushNumber(l: *c.State, s: []const u8) void {
 
 const DecodeError = error{ Lua, OutOfMemory };
 
+/// The integer a key spells in canonical form (what the encoder writes for an integer key).
+fn canonicalInt(s: []const u8) ?i64 {
+    if (s.len == 0 or s.len > 19) return null;
+    const digits = if (s[0] == '-') s[1..] else s;
+    if (digits.len == 0) return null;
+    if (digits.len > 1 and digits[0] == '0') return null;
+    if (std.mem.eql(u8, s, "-0")) return null;
+    for (digits) |ch| if (ch < '0' or ch > '9') return null;
+    return std.fmt.parseInt(i64, s, 10) catch null;
+}
+
 fn decodeValue(l: *c.State, sc: *std.json.Scanner, arena: std.mem.Allocator, tok: std.json.Token, depth: u32) DecodeError!void {
     if (depth > 200) return bind.fail("JSON nested too deeply", .{});
     switch (tok) {
@@ -240,7 +251,9 @@ fn decodeValue(l: *c.State, sc: *std.json.Scanner, arena: std.mem.Allocator, tok
                     .string, .allocated_string => |s| s,
                     else => return bind.fail("invalid JSON object key near byte {d}", .{sc.cursor}),
                 };
-                bind.pushStr(l, key);
+                // integer keys of Lua tables with gaps are written as strings: read them back as
+                // integers so encode/decode round-trips ("12" -> 12; "012", "1.0", "+1" stay strings)
+                if (canonicalInt(key)) |ik| c.lua_pushinteger(l, ik) else bind.pushStr(l, key);
                 const vt = sc.nextAlloc(arena, .alloc_if_needed) catch return bind.fail("invalid JSON near byte {d}", .{sc.cursor});
                 try decodeValue(l, sc, arena, vt, depth + 1);
                 if (vt == .null) {

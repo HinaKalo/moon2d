@@ -43,7 +43,9 @@ they can hold userdata (controllers, runners, emitters).
 ## Entities
 
 `moon.world.new({ gravity = 600, ysort = true, layers = { "back", "world", "front" } })` makes a
-world (scenes with `world = true` or `world = { gravity = 600 }` make one for you).
+world (scenes with `world = true` or `world = { gravity = 600 }` make one for you). Big maps add
+`chunk = 512` (spatial index, sleeping far entities, view culling) and get props, terrain and
+generated worlds: see [LARGE_WORLDS.md](LARGE_WORLDS.md).
 `world:spawn(prefab, props)` returns the entity.
 
 | methods on an entity | what they do |
@@ -63,6 +65,7 @@ world (scenes with `world = true` or `world = { gravity = 600 }` make one for yo
 | `world:tagged(tag)` | a live list, cached |
 | `world:query("vel", "body")` | entities that have those components |
 | `world:near(x, y, r, tag)` | matches within `r`, nearest first |
+| `world:in_rect(x, y, w, h, tag)` | matches whose position is inside the rectangle, by id |
 | `world:count(tag)` | how many match |
 | `world:get(id)` | the entity with that id |
 | `world:on(event, fn)` | every entity's events |

@@ -279,18 +279,116 @@ pub const Emitter = struct {
 // ================================================================ lights
 const Light = struct { x: f32, y: f32, radius: f32, color: Color, intensity: f32, on: bool = true, alive: bool = true };
 
+const static_cell: f32 = 256;
+
+const StaticOcc = struct { r: bind.Rect, alive: bool = true, mark: u32 = 0 };
+
 const LightsData = struct {
     ambient: Color = .{ .r = 20, .g = 20, .b = 40, .a = 255 },
     lights: std.ArrayList(Light) = .empty,
+    /// re-added every frame (moving things); cleared by clear_occluders
     occluders: std.ArrayList(bind.Rect) = .empty,
+    /// added once (walls, trees, buildings), bucketed so a light only looks at those near it
+    statics: std.ArrayList(StaticOcc) = .empty,
+    static_free: std.ArrayList(u32) = .empty,
+    cells: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty,
+    mark: u32 = 0,
+    cand: std.ArrayList(bind.Rect) = .empty,
     acc_slot: ?u32 = null,
     tmp_slot: ?u32 = null,
 
     fn deinit(self: *LightsData) void {
         self.lights.deinit(engine.gpa);
         self.occluders.deinit(engine.gpa);
+        self.statics.deinit(engine.gpa);
+        self.static_free.deinit(engine.gpa);
+        var it = self.cells.valueIterator();
+        while (it.next()) |l| l.deinit(engine.gpa);
+        self.cells.deinit(engine.gpa);
+        self.cand.deinit(engine.gpa);
         if (self.acc_slot) |s| gfx.releaseTexture(s);
         if (self.tmp_slot) |s| gfx.releaseTexture(s);
+    }
+
+    fn key(cx: i32, cy: i32) u64 {
+        return (@as(u64, @as(u32, @bitCast(cx))) << 32) | @as(u32, @bitCast(cy));
+    }
+
+    fn cellRange(r: bind.Rect) [4]i32 {
+        return .{
+            @intFromFloat(std.math.clamp(@floor(r.x / static_cell), -1e8, 1e8)),
+            @intFromFloat(std.math.clamp(@floor(r.y / static_cell), -1e8, 1e8)),
+            @intFromFloat(std.math.clamp(@floor((r.x + r.width) / static_cell), -1e8, 1e8)),
+            @intFromFloat(std.math.clamp(@floor((r.y + r.height) / static_cell), -1e8, 1e8)),
+        };
+    }
+
+    fn addStatic(self: *LightsData, r: bind.Rect) !u32 {
+        const idx: u32 = if (self.static_free.pop()) |i| i else blk: {
+            try self.statics.append(engine.gpa, .{ .r = r });
+            break :blk @intCast(self.statics.items.len - 1);
+        };
+        self.statics.items[idx] = .{ .r = r };
+        const cr = cellRange(r);
+        var cy = cr[1];
+        while (cy <= cr[3]) : (cy += 1) {
+            var cx = cr[0];
+            while (cx <= cr[2]) : (cx += 1) {
+                const gop = try self.cells.getOrPut(engine.gpa, key(cx, cy));
+                if (!gop.found_existing) gop.value_ptr.* = .empty;
+                try gop.value_ptr.append(engine.gpa, idx);
+            }
+        }
+        return idx;
+    }
+
+    fn removeStatic(self: *LightsData, idx: u32) void {
+        const so = &self.statics.items[idx];
+        if (!so.alive) return;
+        const cr = cellRange(so.r);
+        var cy = cr[1];
+        while (cy <= cr[3]) : (cy += 1) {
+            var cx = cr[0];
+            while (cx <= cr[2]) : (cx += 1) {
+                if (self.cells.getPtr(key(cx, cy))) |list| {
+                    for (list.items, 0..) |v, i| if (v == idx) {
+                        _ = list.swapRemove(i);
+                        break;
+                    };
+                }
+            }
+        }
+        so.alive = false;
+        self.static_free.append(engine.gpa, idx) catch {};
+    }
+
+    /// Occluders (world space) whose rectangles touch the box around a light, into cand.
+    fn gather(self: *LightsData, x: f32, y: f32, r: f32) !void {
+        self.cand.clearRetainingCapacity();
+        for (self.occluders.items) |o| {
+            if (o.x < x + r and o.x + o.width > x - r and o.y < y + r and o.y + o.height > y - r) try self.cand.append(engine.gpa, o);
+        }
+        if (self.cells.count() == 0) return;
+        self.mark +%= 1;
+        if (self.mark == 0) {
+            for (self.statics.items) |*so| so.mark = 0;
+            self.mark = 1;
+        }
+        const cr = cellRange(.{ .x = x - r, .y = y - r, .width = r * 2, .height = r * 2 });
+        var cy = cr[1];
+        while (cy <= cr[3]) : (cy += 1) {
+            var cx = cr[0];
+            while (cx <= cr[2]) : (cx += 1) {
+                const list = self.cells.getPtr(key(cx, cy)) orelse continue;
+                for (list.items) |idx| {
+                    const so = &self.statics.items[idx];
+                    if (so.mark == self.mark) continue;
+                    so.mark = self.mark;
+                    const o = so.r;
+                    if (o.x < x + r and o.x + o.width > x - r and o.y < y + r and o.y + o.height > y - r) try self.cand.append(engine.gpa, o);
+                }
+            }
+        }
     }
 };
 
@@ -350,6 +448,10 @@ pub const Lights = struct {
         .clear = clear,
         .occluder = occluder,
         .clear_occluders = clearOccluders,
+        .add_occluder = addOccluder,
+        .remove_occluder = removeOccluder,
+        .clear_static = clearStatic,
+        .occluder_count = occluderCount,
         .set_ambient = setAmbient,
         .draw = draw,
     };
@@ -359,7 +461,11 @@ pub const Lights = struct {
         .remove = .{ "id: integer", "", "Remove a light." },
         .clear = .{ "", "", "Remove all lights." },
         .occluder = .{ "x: number, y: number, w: number, h: number", "", "Add a rectangle that casts shadows (cleared with clear_occluders)." },
-        .clear_occluders = .{ "", "", "Remove all occluders (re-add moving ones every frame)." },
+        .clear_occluders = .{ "", "", "Remove all occluders added with occluder() (re-add moving ones every frame). Static occluders stay." },
+        .add_occluder = .{ "x: number, y: number, w: number, h: number", "integer", "Add a static occluder (walls, trees): kept until removed, and only the lights near it look at it. Returns its id." },
+        .remove_occluder = .{ "id: integer", "", "Remove a static occluder." },
+        .clear_static = .{ "", "", "Remove every static occluder." },
+        .occluder_count = .{ "", "integer, integer", "Per-frame and static occluders." },
         .set_ambient = .{ "c: color", "", "Darkness color where no light reaches." },
         .draw = .{ "ox?: number, oy?: number, zoom?: number", "", "Multiply the lighting over the current target. World point (x, y) maps to (x*zoom + ox, y*zoom + oy) — pass the camera's view (call outside the camera transform)." },
     };
@@ -409,6 +515,24 @@ pub const Lights = struct {
     fn clearOccluders(self: *Lights) void {
         self.data.occluders.clearRetainingCapacity();
     }
+    fn addOccluder(self: *Lights, x: f32, y: f32, w: f32, h: f32) !i64 {
+        return @as(i64, try self.data.addStatic(.{ .x = x, .y = y, .width = w, .height = h })) + 1;
+    }
+    fn removeOccluder(self: *Lights, id: i64) !void {
+        if (id < 1 or id > self.data.statics.items.len) return bind.fail("invalid occluder id {d}", .{id});
+        self.data.removeStatic(@intCast(id - 1));
+    }
+    fn clearStatic(self: *Lights) void {
+        const d = self.data;
+        var it = d.cells.valueIterator();
+        while (it.next()) |l| l.deinit(engine.gpa);
+        d.cells.clearRetainingCapacity();
+        d.statics.clearRetainingCapacity();
+        d.static_free.clearRetainingCapacity();
+    }
+    fn occluderCount(self: *Lights) struct { usize, usize } {
+        return .{ self.data.occluders.items.len, self.data.statics.items.len - self.data.static_free.items.len };
+    }
     fn setAmbient(self: *Lights, col: Color) void {
         self.data.ambient = col;
     }
@@ -443,14 +567,8 @@ pub const Lights = struct {
             col.g = @intFromFloat(@min(255, @as(f32, @floatFromInt(col.g)) * k));
             col.b = @intFromFloat(@min(255, @as(f32, @floatFromInt(col.b)) * k));
             const dst: rl.Rectangle = .{ .x = sx - r, .y = sy - r, .width = r * 2, .height = r * 2 };
-            var shadows = false;
-            for (d.occluders.items) |o| {
-                if (o.x * zoom + ox < sx + r and (o.x + o.width) * zoom + ox > sx - r and o.y * zoom + oy < sy + r and (o.y + o.height) * zoom + oy > sy - r) {
-                    shadows = true;
-                    break;
-                }
-            }
-            if (!shadows) {
+            try d.gather(lt.x, lt.y, lt.radius);
+            if (d.cand.items.len == 0) {
                 rl.beginBlendMode(.additive);
                 rl.drawTexturePro(g, gsrc, dst, .{ .x = 0, .y = 0 }, 0, col);
                 rl.endBlendMode();
@@ -463,7 +581,7 @@ pub const Lights = struct {
             rl.drawTexturePro(g, gsrc, dst, .{ .x = 0, .y = 0 }, 0, col);
             rl.endBlendMode();
             const far = r * 4;
-            for (d.occluders.items) |o| {
+            for (d.cand.items) |o| {
                 const x0 = o.x * zoom + ox;
                 const y0 = o.y * zoom + oy;
                 const x1 = (o.x + o.width) * zoom + ox;

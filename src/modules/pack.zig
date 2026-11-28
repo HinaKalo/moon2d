@@ -23,6 +23,8 @@ pub const lua_api = .{
     .copy = copy,
     .diff = diff,
     .patch = patch,
+    .base64 = base64Encode,
+    .unbase64 = base64Decode,
 };
 
 pub const lua_docs = .{
@@ -33,7 +35,27 @@ pub const lua_docs = .{
     .copy = .{ "value: any", "any", "Deep copy of a table (metatables are kept, nested tables copied). Other values are returned as is." },
     .diff = .{ "old: table, new: table", "table?", "Changes that turn `old` into `new`: {set = {k = v}, del = {k...}, sub = {k = nested diff}}, or nil when equal. Values in `set` are shared with `new`." },
     .patch = .{ "target: table, diff: table", "table", "Apply a diff from `diff` to `target` in place (set values are copied) and return it." },
+    .base64 = .{ "bytes: string", "string", "Standard base64 (with padding): binary data inside JSON saves and text protocols." },
+    .unbase64 = .{ "text: string", "string", "Decode standard base64. Raises on malformed input." },
 };
+
+fn base64Encode(l: *c.State, bytes: []const u8) Error!bind.Pushed {
+    const enc = std.base64.standard.Encoder;
+    const buf = try engine.gpa.alloc(u8, enc.calcSize(bytes.len));
+    defer engine.gpa.free(buf);
+    bind.pushStr(l, enc.encode(buf, bytes));
+    return .{ .n = 1 };
+}
+
+fn base64Decode(l: *c.State, text: []const u8) Error!bind.Pushed {
+    const dec = std.base64.standard.Decoder;
+    const n = dec.calcSizeForSlice(text) catch return bind.fail("invalid base64", .{});
+    const buf = try engine.gpa.alloc(u8, n);
+    defer engine.gpa.free(buf);
+    dec.decode(buf, text) catch return bind.fail("invalid base64", .{});
+    bind.pushStr(l, buf);
+    return .{ .n = 1 };
+}
 
 const max_depth = 100;
 

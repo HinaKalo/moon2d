@@ -84,6 +84,20 @@ local function load_systems()
   end
 end
 
+-- props/<name>.lua: prop kinds (moon.props), terrain/<name>.lua: terrain types (moon.terrain)
+local function load_world_kinds()
+  for _, f in ipairs(list_lua("props")) do
+    local def = run_file(f.path)
+    if type(def) ~= "table" then error(f.path .. " must return a prop kind table", 0) end
+    moon.world.prop_kind(f.name, def)
+  end
+  for _, f in ipairs(list_lua("terrain")) do
+    local def = run_file(f.path)
+    if type(def) ~= "table" then error(f.path .. " must return a terrain type table", 0) end
+    moon.world.terrain_type(f.name, def)
+  end
+end
+
 local function load_data()
   if not moon.fs.is_dir("data") then return end
   for _, e in ipairs(moon.fs.list("data")) do
@@ -152,7 +166,16 @@ end
 local function resolve_target(inst, what)
   if type(what) == "function" then return what(inst) end
   if type(what) == "table" then return what end
-  return inst.world and inst.world:find(what)
+  local w = inst.world
+  if not w then return nil end
+  -- the followed entity is looked up once and kept while it lives (find() scans the world)
+  local cached = inst._follow
+  if cached and inst._follow_what == what and not cached._dead and w.by_id[cached.id] == cached then
+    return cached
+  end
+  local e = w:find(what)
+  inst._follow, inst._follow_what = e, what
+  return e
 end
 
 local function shake_scale() return moon.prefs.get("access.shake", 1) end
@@ -175,13 +198,26 @@ local function setup(inst)
     inst.level = moon.level.load(inst.world, src, opts)
   end
   inst.state = (restore and restore.state) or (def.state and moon.pack.copy(def.state)) or {}
-  if restore and restore.world and inst.world then inst.world:load(restore.world) end
+  if restore and restore.world and inst.world then
+    inst.world:load(restore.world)
+  elseif def.worldgen and inst.world then
+    -- a generated world: worldgen = spec table, or function(inst, args) returning one;
+    -- the seed comes from args.seed, spec.seed or moon.seed; the result is inst.gen (spawn, regions)
+    local spec = type(def.worldgen) == "function" and def.worldgen(inst, args) or def.worldgen
+    local seed = args.seed or spec.seed or moon.seed or 1
+    inst.gen = moon.worldgen.generate(inst.world, spec, seed)
+    inst.state.seed = seed
+    inst.state.spawn = inst.gen.spawn
+  end
   if def.camera ~= false and (def.camera or inst.world) then
     local copts = type(def.camera) == "table" and def.camera or {}
     inst.camera = moon.camera.new(copts)
     inst.camera.max_shake = (inst.camera.max_shake or 8) * shake_scale()
     if inst.level and copts.bounds ~= false then
       inst.camera:set_bounds(0, 0, inst.level.width, inst.level.height)
+    elseif inst.world and inst.world.terrain and copts.bounds ~= false then
+      local w, h = inst.world.terrain:pixel_size()
+      inst.camera:set_bounds(0, 0, w, h)
     end
     local target = copts.follow and resolve_target(inst, copts.follow)
     if target then inst.camera:look_at(target.x, target.y - (copts.lift or 0)) end
@@ -232,6 +268,14 @@ local function update(inst, dt)
       cam:follow(target.x, target.y - (copts.lift or 0), v and v.x, v and v.y)
     end
     cam:update(dt)
+    -- large worlds: the camera keeps its surroundings awake
+    local w = inst.world
+    if w and w.space then
+      local pts = inst._cam_points or {}
+      inst._cam_points = pts
+      pts[1], pts[2] = cam.x, cam.y
+      w:set_anchor_points(pts)
+    end
   end
 end
 
@@ -255,7 +299,10 @@ local function draw(inst, alpha)
   end
   if def.draw_back then def.draw_back(inst) end
   if inst.level then inst.level:draw(cam) end
-  if inst.world then inst.world:draw() end
+  if inst.world then
+    if cam and inst.world.space then inst.world.view = cam:visible(0) end
+    inst.world:draw()
+  end
   local effects = package.loaded["moon.effects"]
   if effects and inst.world then effects.draw() end
   if def.draw then def.draw(inst) end
@@ -492,6 +539,7 @@ function M.load()
   load_components()
   load_prefabs()
   load_systems()
+  load_world_kinds()
   load_data()
   load_locales()
   load_theme()

@@ -173,6 +173,35 @@ pub const WorldData = struct {
         return idx;
     }
 
+    /// Replace the tile grid from native data (moon.terrain); `solid`/`oneway` list cell values
+    /// (empty solid = every non-zero value is solid).
+    pub fn setGrid(self: *WorldData, cols: i32, rows: i32, tw: f32, th: f32, ox: f32, oy: f32, cells: []const u16, solid: []const i32, oneway: []const i32, layer: u32) !void {
+        var t = &self.tiles;
+        engine.gpa.free(t.cells);
+        engine.gpa.free(t.kinds);
+        t.* = .{ .cols = cols, .rows = rows, .tw = tw, .th = th, .ox = ox, .oy = oy, .layer = layer };
+        t.n_solid = @min(solid.len, t.solid_values.len);
+        @memcpy(t.solid_values[0..t.n_solid], solid[0..t.n_solid]);
+        t.n_oneway = @min(oneway.len, t.oneway_values.len);
+        @memcpy(t.oneway_values[0..t.n_oneway], oneway[0..t.n_oneway]);
+        const n: usize = @intCast(cols * rows);
+        t.cells = try engine.gpa.alloc(i32, n);
+        t.kinds = try engine.gpa.alloc(u8, n);
+        for (0..n) |i| {
+            t.cells[i] = cells[i];
+            t.kinds[i] = t.classify(t.cells[i]);
+        }
+    }
+
+    /// Change one tile cell from native code (ignored outside the grid).
+    pub fn setCell(self: *WorldData, cx: i32, cy: i32, v: i32) void {
+        const t = &self.tiles;
+        if (cx < 0 or cy < 0 or cx >= t.cols or cy >= t.rows) return;
+        const i: usize = @intCast(cy * t.cols + cx);
+        t.cells[i] = v;
+        t.kinds[i] = t.classify(v);
+    }
+
     pub fn remove(self: *WorldData, idx: u32) void {
         self.unregister(idx);
         self.bodies.items[idx].alive = false;
