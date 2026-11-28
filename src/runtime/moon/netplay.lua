@@ -25,6 +25,54 @@ local pack = moon.pack
 
 local M = { PROTOCOL = 1, handlers = {}, sessions = {}, hosts = {} }
 
+---Deflate messages of 1 KB and more once both sides said they can (hello / welcome caps.z).
+---Set to false before connecting / hosting to keep every message uncompressed.
+M.compress = true
+
+---What this side announces in hello / welcome.
+function M.caps()
+  return { z = M.compress or nil }
+end
+
+---This install's device key (prefs `net.device`, created on first use). Servers never see it
+---raw in their records: they keep a hash of it as the player's identity ("d:..."), which brings a
+---player back to their seat (and, in persistent rooms, their character) from a new connection.
+function M.device()
+  local d = moon.prefs.get("net.device")
+  if type(d) ~= "string" or #d < 16 then
+    d = moon.crypto.token(16)
+    moon.prefs.set("net.device", d)
+  end
+  return d
+end
+
+local function host_of(url)
+  return type(url) == "string" and url:match("^%a+://([^/:]+)") or nil
+end
+
+---Who a hello comes from: "u:<id>" for a signed-in account the server's moon.backend knows,
+---"d:<hash>" for a device key, nil otherwise (then only the seat token identifies the player).
+function M.identity_of(m, backend)
+  if backend and type(m.session) == "string" and backend.user_for_token then
+    local u = backend.user_for_token(m.session)
+    if u and u.id then return "u:" .. tostring(u.id) end
+  end
+  if type(m.device) == "string" and #m.device >= 16 and #m.device <= 128 then
+    return "d:" .. moon.crypto.sha256("moon.netplay.device:" .. m.device):sub(1, 32)
+  end
+  return nil
+end
+
+---Turn compression on for a connection when the other side announced it (server: on hello;
+---client: on welcome).
+function M.agree(conn, caps)
+  if M.compress and type(caps) == "table" and caps.z then
+    moon.net.configure(conn, { compress = true })
+    return true
+  end
+  return false
+end
+
 -- ------------------------------------------------------------------ event routing
 
 ---Route a connection's events to `handler` (an object with :on_event(ev)).
@@ -167,13 +215,21 @@ Session.__index = Session
 M.Session = Session
 
 ---Connect to a server. opts: name, token (reconnect), latency/jitter (simulation), world (a
----moon.world to mirror into; default: a new one), interp (seconds behind, 0.1).
+---moon.world to mirror into; default: a new one), interp (seconds behind, 0.1), device (identity
+---key: default this install's M.device(); false sends none, a string uses that one; two sessions in
+---one process need different ones to be different players).
+---A signed-in moon.online account is announced (its session) only to the server moon.online talks to.
 function M.connect(url, opts)
   opts = opts or {}
   local conn = moon.net.connect(url, opts)
   local s = M.session(conn, opts)
   s.url, s.net_opts = url, opts
   s.auto_reconnect = opts.reconnect ~= false
+  if opts.device ~= false then s.device = type(opts.device) == "string" and opts.device or M.device() end
+  local online = moon.online
+  if opts.account ~= false and online and online.ready and online.token and host_of(online.url) == host_of(url) then
+    s.account_session = online.token
+  end
   return s
 end
 
@@ -215,8 +271,10 @@ function Session:rpc(entity, name, args)
   self:send({ t = "rpc", id = id, name = name, args = args })
 end
 
+---Leave for good: the server frees the seat at once (no grace period for a reconnect).
 function Session:close()
   self.leaving = true
+  self:send({ t = "bye" })
   moon.net.close(self.conn)
   self.state = "closed"
 end
@@ -238,9 +296,10 @@ end
 function Session:on_event(ev)
   if ev.type == "open" then
     self.state = "hello"
-    self:send({ t = "hello", v = M.PROTOCOL, schema = M.schema_hash(), name = self.name, token = self.token })
+    self:send({ t = "hello", v = M.PROTOCOL, schema = M.schema_hash(), name = self.name, token = self.token, caps = M.caps(),
+                device = self.device, session = self.account_session })
   elseif ev.type == "close" then
-    if self.state == "rejected" then return end
+    if self.state == "rejected" or self.state == "kicked" then return end
     local was_in_room = self.room ~= nil and self.state ~= "closed"
     self.state, self.reason = "closed", ev.reason
     self:emit("closed", ev.reason)
@@ -256,6 +315,7 @@ function Session:handle(m)
   local t = m.t
   if t == "welcome" then
     self.state, self.id, self.token = "ready", m.id, m.token
+    self.compressed = M.agree(self.conn, m.caps)
     self:emit("welcome", m)
     if self.want_join then self:join(self.want_join) end
   elseif t == "reject" then
@@ -264,7 +324,19 @@ function Session:handle(m)
   elseif t == "joined" then
     self.room, self.index, self.mode, self.code = m.room, m.index, m.mode, m.code
     self.state = "joined"
+    -- back on a held seat: number inputs after the last one the server applied (a new process starts
+    -- from 0; a reconnecting session is past it already)
+    if m.resumed and m.ack and m.ack > self.seq then self.seq = m.ack end
+    self.resumed = m.resumed or false
     self:emit("joined", m)
+  elseif t == "kicked" then
+    -- another connection took this seat (the same player from elsewhere), or the room removed us
+    self.state, self.reason, self.leaving = "kicked", m.reason, true
+    self:emit("kicked", m.reason)
+  elseif t == "away" then
+    self:emit("away", m.index)
+  elseif t == "rejoined" then
+    self:emit("rejoined", m.index)
   elseif t == "snap" then
     self:apply_snapshot(m)
   elseif t == "start" then
@@ -284,7 +356,7 @@ function Session:handle(m)
   elseif t == "msg" then
     self:emit("message", m.data, m.from)
   elseif t == "left" then
-    self:emit("left", m.index)
+    self:emit("left", m.index, m.reason)
   elseif t == "room_lost" then
     -- the room ended under us (an error on the server): back in the lobby, ask again
     self.room, self.state, self.history = nil, "ready", {}
@@ -599,9 +671,10 @@ function M.host(def, opts)
   opts = opts or {}
   local h = setmetatable({
     def = def, mode = def.mode or "authoritative", max = def.players or 4, players = {}, by_conn = {},
-    tick = 0, send_every = def.send_every or 2, started = false, code = opts.code, kind = opts.kind or "room",
+    tick = 0, time = 0, send_every = def.send_every or 2, started = false, code = opts.code, kind = opts.kind or "room",
     hashes = {}, state = moon.pack.copy(def.state or {}), id = opts.id or 0,
   }, Host)
+  h.seat_grace = M.seat_grace(def, h.mode)
   if h.mode == "authoritative" or def.world then
     h.world = moon.world.new(type(def.world) == "table" and def.world or {})
     if def.level then h.level = moon.level.load(h.world, def.level) end
@@ -611,45 +684,97 @@ function M.host(def, opts)
   return h
 end
 
+---Seconds a dropped player's seat (and entity) is held for a reconnect: def.seat_grace, else 30 in
+---persistent rooms, 60 in authoritative ones; rollback matches hold seats until the room ends.
+function M.seat_grace(def, mode)
+  if def.seat_grace then return def.seat_grace end
+  if def.persist then return 30 end
+  if (mode or def.mode) == "rollback" then return math.huge end
+  return 60
+end
+
+---Players with a live connection.
 function Host:count()
   local n = 0
-  for _, p in pairs(self.players) do if p.connected then n = n + 1 end end
+  for _, p in pairs(self.players) do if p.state == "online" then n = n + 1 end end
   return n
 end
 
-function Host:full() return self:count() >= self.max end
+---Seats in use: players online and those away (held for a reconnect).
+function Host:taken()
+  local n = 0
+  for _ in pairs(self.players) do n = n + 1 end
+  return n
+end
+
+function Host:full() return self:taken() >= self.max end
 
 local function free_index(h)
   for i = 1, h.max do
-    local taken = false
-    for _, p in pairs(h.players) do if p.index == i then taken = true end end
-    if not taken then return i end
+    if not h.players[i] then return i end
   end
 end
 
----A connection joins (the lobby already said hello). info: { name, token }.
+-- The seat this joining connection may take over: same token (any state), else same identity when
+-- that seat is away, or online on a connection that has gone quiet (a client that restarted before
+-- the server noticed the old connection drop; live clients ping every second).
+local function held_seat(h, info)
+  if info.token then
+    for _, p in pairs(h.players) do
+      if p.token == info.token then return p end
+    end
+  end
+  if info.identity then
+    for _, p in pairs(h.players) do
+      if p.identity == info.identity then
+        if p.state == "away" then return p end
+        local st = moon.net.stats(p.conn)
+        if not st or not st.open or (st.idle or 0) > 3 then return p end
+      end
+    end
+  end
+  return nil
+end
+
+---A connection joins (the lobby already said hello). info: { name, token, identity }.
+---A player coming back (token, or identity: see held_seat) gets their seat and entity again; a
+---connection still holding that seat is told { t = "kicked", reason = "replaced" } and closed.
 function Host:join(conn, info)
   info = info or {}
-  -- reconnect: same token, same player
-  for _, p in pairs(self.players) do
-    if info.token and p.token == info.token and not p.connected then
-      -- inputs that arrived before the drop are still applied; the client keeps numbering on
-      p.conn, p.connected = conn, true
-      self.by_conn[conn] = p
-      M.route(conn, self)
-      moon.net.send(conn, { t = "joined", room = self.id, index = p.index, mode = self.mode, code = self.code })
-      if self.world then p.base = {} end
-      if self.def.on_rejoin then self.def.on_rejoin(self, p) end
-      return p
+  local p = held_seat(self, info)
+  if p then
+    if p.state == "online" and p.conn ~= conn then
+      local old = p.conn
+      self.by_conn[old] = nil
+      M.unroute(old)
+      moon.net.send(old, { t = "kicked", reason = "replaced" })
+      moon.net.close(old)
+      if self.on_player_left then self.on_player_left(self, { conn = old, index = p.index, token = p.token }, "replaced") end
     end
+    local was_away = p.state == "away"
+    p.conn, p.connected, p.state, p.away_since = conn, true, "online", nil
+    p.name = info.name or p.name
+    p.token = info.token or p.token
+    p.identity = p.identity or info.identity
+    -- inputs the old connection delivered are still applied; the client numbers on after p.ack
+    self.by_conn[conn] = p
+    M.route(conn, self)
+    moon.net.send(conn, { t = "joined", room = self.id, index = p.index, mode = self.mode, code = self.code, resumed = true, ack = p.ack })
+    if self.world then p.base = {} end
+    if was_away then
+      self:broadcast({ t = "rejoined", index = p.index }, p)
+      if self.on_seat_back then self.on_seat_back(self, p) end
+    end
+    if self.def.on_rejoin then self.def.on_rejoin(self, p) end
+    return p
   end
   local index = free_index(self)
   if not index then
     moon.net.send(conn, { t = "reject", reason = "room full" })
     return nil
   end
-  local p = { conn = conn, index = index, name = info.name or ("player" .. index), token = info.token, connected = true,
-              inputs = {}, last_input = {}, ack = 0, base = {} }
+  p = { conn = conn, index = index, name = info.name or ("player" .. index), token = info.token, identity = info.identity,
+        connected = true, state = "online", inputs = {}, last_input = {}, ack = 0, base = {} }
   self.players[index] = p
   self.by_conn[conn] = p
   M.route(conn, self)
@@ -672,15 +797,43 @@ function Host:start_match()
   end
 end
 
+---A player's connection ended: their seat is held for seat_grace seconds (state "away"; others
+---get { t = "away" }), then released. reason "bye" (the client left on purpose) releases at once.
 function Host:leave(p, reason)
-  if not p.connected then return end
-  p.connected = false
+  if p.state ~= "online" then return end
+  p.connected, p.state, p.away_since = false, "away", self.time
   self.by_conn[p.conn] = nil
   M.unroute(p.conn)
   if self.def.on_leave then self.def.on_leave(self, p, reason) end
   if self.on_player_left then self.on_player_left(self, p, reason) end
-  self:broadcast({ t = "left", index = p.index })
+  if reason == "bye" or self.seat_grace <= 0 then
+    self:release(p, reason)
+  else
+    self:broadcast({ t = "away", index = p.index })
+    if self.on_seat_away then self.on_seat_away(self, p) end
+  end
   if self.on_empty and self:count() == 0 then self.on_empty(self) end
+end
+
+---Free a seat for good: def.on_release(room, p, reason) runs first (it may keep or store the
+---player's entity, see 2A.4 records); otherwise the entity is removed. Everyone gets
+---{ t = "left", index, reason }.
+function Host:release(p, reason)
+  if self.players[p.index] ~= p then return end
+  if p.state == "online" then
+    self.by_conn[p.conn] = nil
+    M.unroute(p.conn)
+    if self.on_player_left then self.on_player_left(self, p, reason) end
+  end
+  self.players[p.index] = nil
+  p.state, p.connected = "released", false
+  local keep = self.def.on_release and self.def.on_release(self, p, reason)
+  if not keep and not self.def.keep_entities and p.entity and self.world then
+    local e = self.world:get(p.entity)
+    if e then e:kill() end
+  end
+  self:broadcast({ t = "left", index = p.index, reason = reason })
+  if self.on_seat_released then self.on_seat_released(self, p, reason) end
 end
 
 function Host:broadcast(msg, except)
@@ -711,8 +864,9 @@ function Host:on_event(ev)
         if m.v ~= M.PROTOCOL or m.schema ~= M.schema_hash() then
           moon.net.send(ev.conn, { t = "reject", reason = "version: please update the game" })
         else
-          self.pending[ev.conn] = { name = m.name, token = m.token or tostring(ev.conn) }
-          moon.net.send(ev.conn, { t = "welcome", id = ev.conn, token = self.pending[ev.conn].token })
+          self.pending[ev.conn] = { name = m.name, token = m.token or moon.crypto.token(8), identity = M.identity_of(m) }
+          M.agree(ev.conn, m.caps)
+          moon.net.send(ev.conn, { t = "welcome", id = ev.conn, token = self.pending[ev.conn].token, caps = M.caps() })
         end
       elseif m.t == "join" and type(self.pending[ev.conn]) == "table" then
         local info = self.pending[ev.conn]
@@ -730,7 +884,9 @@ function Host:on_event(ev)
   end
   if ev.type ~= "message" or not p then return end
   local m = ev.data
-  if m.t == "in" then
+  if m.t == "bye" then
+    self:release(p, "bye")
+  elseif m.t == "in" then
     p.inputs[#p.inputs + 1] = m
     if #p.inputs > 120 then table.remove(p.inputs, 1) end
   elseif m.t == "ri" then
@@ -823,6 +979,13 @@ end
 ---Advance the room one tick: inputs (one per player per tick), the world, snapshots.
 function Host:update(dt)
   self.tick = self.tick + 1
+  self.time = self.time + dt
+  -- seats held for players who did not come back in time
+  if self.seat_grace < math.huge then
+    for _, p in pairs(self.players) do
+      if p.state == "away" and self.time - p.away_since >= self.seat_grace then self:release(p, "timeout") end
+    end
+  end
   if self.world then
     -- every input a client sent is applied exactly once (its prediction replays the same ones);
     -- a tick without input moves nothing, and a backlog drains two per tick

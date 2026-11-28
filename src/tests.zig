@@ -6,6 +6,7 @@ test {
     engine.init(std.testing.allocator, std.testing.io);
     std.testing.refAllDecls(@import("core/vfs.zig"));
     std.testing.refAllDecls(@import("core/detmath.zig"));
+    std.testing.refAllDecls(@import("core/zflate.zig"));
     std.testing.refAllDecls(@import("core/aseprite.zig"));
     std.testing.refAllDecls(@import("lua/bind_test.zig"));
     std.testing.refAllDecls(@import("lua/vm_threads_test.zig"));

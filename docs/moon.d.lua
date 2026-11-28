@@ -2035,6 +2035,18 @@ function moon.pack.base64(bytes) end
 ---@return string
 function moon.pack.unbase64(text) end
 
+---Compress bytes as a raw deflate stream (RFC 1951; level 1 fastest .. 9 smallest, default 6). Saves and big payloads; network messages are compressed natively (moon.net.configure compress).
+---@param bytes string
+---@param level? integer
+---@return string
+function moon.pack.deflate(bytes, level) end
+
+---Decompress a raw deflate stream. Raises on malformed input or when the result would exceed `max` bytes (default 256 MB).
+---@param bytes string
+---@param max? integer
+---@return string
+function moon.pack.inflate(bytes, max) end
+
 ---@class moon.http
 moon.http = {}
 
@@ -2100,9 +2112,9 @@ function moon.net.poll() end
 ---@param opts {latency?: number, jitter?: number, loss?: number}
 function moon.net.sim(conn, opts) end
 
----Traffic counters of a connection.
+---Traffic counters of a connection: bytes_* count message bytes before compression, wire_* as they travel (wire_out grows when the writer thread sends); idle = seconds since anything arrived on a WebSocket (0 for loopback and browser connections).
 ---@param conn integer
----@return {bytes_in: integer, bytes_out: integer, msgs_in: integer, msgs_out: integer, open: boolean}?
+---@return {bytes_in: integer, bytes_out: integer, wire_in: integer, wire_out: integer, msgs_in: integer, msgs_out: integer, idle: number, open: boolean}?
 function moon.net.stats(conn) end
 
 ---Server: route a connection's future events to a room VM (0 = back to the main VM).
@@ -2174,9 +2186,9 @@ function moon.net.pending(conn) end
 ---@return 'ws'|'web'|'loopback'?
 function moon.net.transport(conn) end
 
----Limits of one connection, or the defaults for new ones with nil: largest incoming message (bytes, server peers; default 1 MB), send backlog before a slow peer is dropped (default 8 MB), seconds idle before a ping (10) and seconds silent before the connection closes (30; 0 = never).
+---Limits of one connection, or the defaults for new ones with nil: largest incoming message (bytes, server peers; default 1 MB), send backlog before a slow peer is dropped (default 8 MB), seconds idle before a ping (10), seconds silent before the connection closes (30; 0 = never), and whether messages of 1 KB and more are deflated (default off: turn it on only when the other side runs moon2d, which inflates them; moon.netplay does after hello/welcome).
 ---@param conn integer?
----@param opts {max_message?: integer, max_queue?: integer, ping?: number, timeout?: number}
+---@param opts {max_message?: integer, max_queue?: integer, ping?: number, timeout?: number, compress?: boolean}
 function moon.net.configure(conn, opts) end
 
 ---The VM that receives the connection's events (0 = main VM, else a room id).

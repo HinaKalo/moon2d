@@ -538,6 +538,8 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `patch` | `target: table, diff: table` | `table` | Apply a diff from `diff` to `target` in place (set values are copied) and return it. |
 | `base64` | `bytes: string` | `string` | Standard base64 (with padding): binary data inside JSON saves and text protocols. |
 | `unbase64` | `text: string` | `string` | Decode standard base64. Raises on malformed input. |
+| `deflate` | `bytes: string, level?: integer` | `string` | Compress bytes as a raw deflate stream (RFC 1951; level 1 fastest .. 9 smallest, default 6). Saves and big payloads; network messages are compressed natively (moon.net.configure compress). |
+| `inflate` | `bytes: string, max?: integer` | `string` | Decompress a raw deflate stream. Raises on malformed input or when the result would exceed `max` bytes (default 256 MB). |
 
 ## moon.http
 
@@ -559,7 +561,7 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `close` | `conn: integer` | `` | Close a connection (a 'close' event reaches the other side). |
 | `poll` | `` | `{type: 'open'\|'message'\|'close'\|'room'\|'http'\|'returned', conn: integer, data?: any, reason?: string, from?: integer}[]` | Events delivered to this VM since the last poll (in arrival order). 'returned': a room ended with this connection in it and handed it back to the main VM. |
 | `sim` | `conn: integer?, opts: {latency?: number, jitter?: number, loss?: number}` | `` | Network simulation (milliseconds; loss 0..1 of unreliable messages) for one connection's incoming events, or the default for new ones with nil. |
-| `stats` | `conn: integer` | `{bytes_in: integer, bytes_out: integer, msgs_in: integer, msgs_out: integer, open: boolean}?` | Traffic counters of a connection. |
+| `stats` | `conn: integer` | `{bytes_in: integer, bytes_out: integer, wire_in: integer, wire_out: integer, msgs_in: integer, msgs_out: integer, idle: number, open: boolean}?` | Traffic counters of a connection: bytes_* count message bytes before compression, wire_* as they travel (wire_out grows when the writer thread sends); idle = seconds since anything arrived on a WebSocket (0 for loopback and browser connections). |
 | `assign` | `conn: integer, room: integer` | `boolean` | Server: route a connection's future events to a room VM (0 = back to the main VM). |
 | `room_start` | `kind: string, args?: any` | `integer` | Server: run server/rooms/<kind>.lua in a new Lua VM on its own thread. Returns the room id. |
 | `room_send` | `room: integer, value: any` | `boolean` | Main VM to room: a 'room' event with the value. |
@@ -573,7 +575,7 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `send_packed` | `conn: integer, bytes: string, opts?: {unreliable?: boolean}` | `boolean` | Send bytes that already are a moon.pack value (moon.pack.encode): encode once, send to many. |
 | `pending` | `conn: integer` | `integer` | Bytes queued for the connection and not written to its socket yet (a slow peer's backlog). |
 | `transport` | `conn: integer` | `'ws'\|'web'\|'loopback'?` | How the connection travels: desktop WebSocket, browser WebSocket, or in-process loopback. |
-| `configure` | `conn: integer?, opts: {max_message?: integer, max_queue?: integer, ping?: number, timeout?: number}` | `` | Limits of one connection, or the defaults for new ones with nil: largest incoming message (bytes, server peers; default 1 MB), send backlog before a slow peer is dropped (default 8 MB), seconds idle before a ping (10) and seconds silent before the connection closes (30; 0 = never). |
+| `configure` | `conn: integer?, opts: {max_message?: integer, max_queue?: integer, ping?: number, timeout?: number, compress?: boolean}` | `` | Limits of one connection, or the defaults for new ones with nil: largest incoming message (bytes, server peers; default 1 MB), send backlog before a slow peer is dropped (default 8 MB), seconds idle before a ping (10), seconds silent before the connection closes (30; 0 = never), and whether messages of 1 KB and more are deflated (default off: turn it on only when the other side runs moon2d, which inflates them; moon.netplay does after hello/welcome). |
 | `owner` | `conn: integer` | `integer?` | The VM that receives the connection's events (0 = main VM, else a room id). |
 | `requeue` | `conn: integer, events: {type: 'open'\|'message'\|'close', data?: any, reason?: string}[]` | `` | Hand events this VM polled but did not handle to the connection's current owner, ahead of what arrived since (moon.netplay.pump does this when a connection moves mid-batch). |
 

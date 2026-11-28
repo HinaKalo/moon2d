@@ -317,33 +317,174 @@ pub fn defaultFont() *FontObj {
     return &default_font;
 }
 
-/// Desktop-only fallback for non-ASCII text when the game did not ship a font.
+/// System fonts with Chinese/Japanese/Korean glyphs, tried in order (Windows, Linux distributions,
+/// macOS). Font collections (.ttc) work: their first font is used.
+const cjk_candidates = [_][]const u8{
+    "C:/Windows/Fonts/simhei.ttf",
+    "C:/Windows/Fonts/Deng.ttf",
+    "C:/Windows/Fonts/msyh.ttc",
+    "C:/Windows/Fonts/simkai.ttf",
+    // Debian / Ubuntu (fonts-noto-cjk, fonts-wqy-microhei, fonts-wqy-zenhei, fonts-droid-fallback)
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+    "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+    // Arch, Fedora
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+    "/usr/share/fonts/wqy-microhei/wqy-microhei.ttc",
+    // macOS
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/System/Library/Fonts/Hiragino Sans GB.ttc",
+    "/Library/Fonts/Arial Unicode.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+};
+
+/// Desktop-only fallback for non-ASCII text when the game did not ship a font. MOON_CJK_FONT (a
+/// .ttf/.otf/.ttc path) is tried before the built-in list.
 pub fn cjkFallback() ?*FontObj {
     if (cjk_tried) return cjk_fallback;
     cjk_tried = true;
     if (engine.is_web) return null;
-    const candidates = [_][]const u8{
-        "C:/Windows/Fonts/simhei.ttf",
-        "C:/Windows/Fonts/Deng.ttf",
-        "C:/Windows/Fonts/simkai.ttf",
-        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-    };
-    for (candidates) |p| {
-        const data = std.Io.Dir.cwd().readFileAlloc(engine.io, p, engine.gpa, .unlimited) catch continue;
-        const obj = engine.gpa.create(FontObj) catch return null;
-        obj.* = .{ .data = data, .base_size = @max(engine.conf.font_size, 12), .filter = .linear };
-        cjk_fallback = obj;
-        log.info("font: using system fallback {s} for non-ASCII text", .{p});
-        return obj;
+    if (engine.getEnv("MOON_CJK_FONT")) |p| {
+        if (useFallback(p)) |obj| return obj;
+        log.warn("font: MOON_CJK_FONT '{s}' could not be loaded", .{p});
     }
+    for (cjk_candidates) |p| {
+        if (useFallback(p)) |obj| return obj;
+    }
+    log.warn("font: no system font with CJK glyphs found (set MOON_CJK_FONT or conf.font)", .{});
     return null;
 }
 
+fn useFallback(p: []const u8) ?*FontObj {
+    const raw = std.Io.Dir.cwd().readFileAlloc(engine.io, p, engine.gpa, .unlimited) catch return null;
+    const data = standaloneFont(engine.gpa, raw) catch |e| {
+        engine.gpa.free(raw);
+        log.warn("font: {s}: {s}", .{ p, @errorName(e) });
+        return null;
+    };
+    const obj = engine.gpa.create(FontObj) catch {
+        engine.gpa.free(data);
+        return null;
+    };
+    obj.* = .{ .data = data, .base_size = @max(engine.conf.font_size, 12), .filter = .linear };
+    cjk_fallback = obj;
+    log.info("font: using system fallback {s} for non-ASCII text", .{p});
+    return obj;
+}
+
 pub fn loadFromVfs(path: []const u8, size: i32) !FontObj {
-    const data = try engine.vfs.read(path);
+    const data = try standaloneFont(engine.gpa, try engine.vfs.read(path));
     var obj: FontObj = .{ .data = data, .base_size = size, .path = engine.dupe(path) };
     obj.filter = engine.conf.filter;
     return obj;
+}
+
+fn be16(b: []const u8, at: usize) error{BadFont}!u16 {
+    if (at + 2 > b.len) return error.BadFont;
+    return std.mem.readInt(u16, b[at..][0..2], .big);
+}
+
+fn be32(b: []const u8, at: usize) error{BadFont}!u32 {
+    if (at + 4 > b.len) return error.BadFont;
+    return std.mem.readInt(u32, b[at..][0..4], .big);
+}
+
+/// Font bytes raylib can read. raylib rasterizes from offset 0, but a font collection (.ttc: one
+/// file, several fonts sharing tables) starts with a 'ttcf' header instead of a font. For one, the
+/// first font is copied out as a standalone TrueType/OpenType file (its table directory and the
+/// tables it uses, offsets rewritten). Takes ownership of `data`; other fonts are returned as they are.
+pub fn standaloneFont(gpa: std.mem.Allocator, data: []u8) ![]u8 {
+    if (data.len < 12 or !std.mem.eql(u8, data[0..4], "ttcf")) return data;
+    defer gpa.free(data);
+    if (try be32(data, 8) == 0) return error.BadFont; // no fonts in the collection
+    const start = try be32(data, 12);
+    const n = try be16(data, start + 4);
+    if (n == 0 or n > 512) return error.BadFont;
+    const dir_len = 12 + 16 * @as(usize, n);
+    // size of the new file: the directory, then every table padded to 4 bytes
+    var total: usize = dir_len;
+    for (0..n) |i| {
+        const rec = start + 12 + 16 * i;
+        const off = try be32(data, rec + 8);
+        const len = try be32(data, rec + 12);
+        if (@as(usize, off) + len > data.len) return error.BadFont;
+        total += (@as(usize, len) + 3) & ~@as(usize, 3);
+    }
+    const out = try gpa.alloc(u8, total);
+    errdefer gpa.free(out);
+    @memset(out, 0);
+    // offset table: sfnt version, numTables, searchRange, entrySelector, rangeShift (as they were)
+    @memcpy(out[0..12], data[start..][0..12]);
+    var at: usize = dir_len;
+    for (0..n) |i| {
+        const rec = start + 12 + 16 * i;
+        const off = try be32(data, rec + 8);
+        const len = try be32(data, rec + 12);
+        const dst = 12 + 16 * i;
+        @memcpy(out[dst..][0..8], data[rec..][0..8]); // tag, checksum
+        std.mem.writeInt(u32, out[dst + 8 ..][0..4], @intCast(at), .big);
+        std.mem.writeInt(u32, out[dst + 12 ..][0..4], len, .big);
+        @memcpy(out[at..][0..len], data[off..][0..len]);
+        at += (@as(usize, len) + 3) & ~@as(usize, 3);
+    }
+    return out;
+}
+
+test "standaloneFont copies the first font out of a collection" {
+    const gpa = std.testing.allocator;
+    // a collection with one font of two tables ('cmap' 3 bytes, 'head' 4 bytes)
+    var ttc: std.ArrayList(u8) = .empty;
+    defer ttc.deinit(gpa);
+    const w = struct {
+        fn u32be(list: *std.ArrayList(u8), a: std.mem.Allocator, v: u32) !void {
+            var b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b, v, .big);
+            try list.appendSlice(a, &b);
+        }
+        fn u16be(list: *std.ArrayList(u8), a: std.mem.Allocator, v: u16) !void {
+            var b: [2]u8 = undefined;
+            std.mem.writeInt(u16, &b, v, .big);
+            try list.appendSlice(a, &b);
+        }
+    };
+    try ttc.appendSlice(gpa, "ttcf");
+    try w.u32be(&ttc, gpa, 0x00010000);
+    try w.u32be(&ttc, gpa, 1); // one font
+    try w.u32be(&ttc, gpa, 16); // at 16
+    try w.u32be(&ttc, gpa, 0x00010000); // sfnt version
+    try w.u16be(&ttc, gpa, 2);
+    try w.u16be(&ttc, gpa, 32);
+    try w.u16be(&ttc, gpa, 1);
+    try w.u16be(&ttc, gpa, 0);
+    // tables follow the directory: 16 + 12 + 32 = 60
+    try ttc.appendSlice(gpa, "cmap");
+    try w.u32be(&ttc, gpa, 0xAAAAAAAA);
+    try w.u32be(&ttc, gpa, 60);
+    try w.u32be(&ttc, gpa, 3);
+    try ttc.appendSlice(gpa, "head");
+    try w.u32be(&ttc, gpa, 0xBBBBBBBB);
+    try w.u32be(&ttc, gpa, 64);
+    try w.u32be(&ttc, gpa, 4);
+    try ttc.appendSlice(gpa, "abc\x00wxyz");
+    const out = try standaloneFont(gpa, try gpa.dupe(u8, ttc.items));
+    defer gpa.free(out);
+    try std.testing.expectEqual(@as(usize, 12 + 32 + 4 + 4), out.len);
+    try std.testing.expectEqual(@as(u32, 0x00010000), std.mem.readInt(u32, out[0..4], .big));
+    try std.testing.expectEqualStrings("cmap", out[12..16]);
+    const cmap_off = std.mem.readInt(u32, out[20..24], .big);
+    try std.testing.expectEqualStrings("abc", out[cmap_off..][0..3]);
+    try std.testing.expectEqualStrings("head", out[28..32]);
+    const head_off = std.mem.readInt(u32, out[36..40], .big);
+    try std.testing.expectEqualStrings("wxyz", out[head_off..][0..4]);
+    // a plain font comes back untouched; a truncated collection is an error
+    const plain = try gpa.dupe(u8, "\x00\x01\x00\x00rest-of-a-font");
+    const same = try standaloneFont(gpa, plain);
+    defer gpa.free(same);
+    try std.testing.expectEqual(plain.ptr, same.ptr);
+    try std.testing.expectError(error.BadFont, standaloneFont(gpa, try gpa.dupe(u8, ttc.items[0..40])));
 }
 
 fn hasNonAscii(text: []const u8) bool {

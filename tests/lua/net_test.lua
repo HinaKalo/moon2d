@@ -255,3 +255,233 @@ describe("netplay room features", function()
     expect(rawget(host.world:get(e1), "rpc")).to_be(nil)
   end)
 end)
+
+describe("moon.net websocket", function()
+  local port = 47613
+
+  -- bytes that do not compress (a fixed linear congruential sequence)
+  local function noise(n, seed)
+    local out, x = {}, seed
+    for i = 1, n do
+      x = (x * 1103515245 + 12345) % 2147483648
+      out[i] = string.char((x >> 16) & 255)
+    end
+    return table.concat(out)
+  end
+
+  -- poll until done(events) is true or `secs` pass; returns the events seen
+  local function collect(secs, done)
+    local evs, until_t = {}, moon.net.now() + secs
+    while moon.net.now() < until_t do
+      for _, ev in ipairs(moon.net.poll()) do evs[#evs + 1] = ev end
+      if done(evs) then break end
+    end
+    return evs
+  end
+
+  local function of(evs, kind, conn)
+    local list = {}
+    for _, ev in ipairs(evs) do
+      if ev.type == kind and ev.conn == conn then list[#list + 1] = ev end
+    end
+    return list
+  end
+
+  it("carries big messages, deflates them when both ends agree, and drops oversized ones", function()
+    local ok = moon.net.listen(port, { host = "127.0.0.1" })
+    if not ok then return end -- the port is taken on this machine: nothing to check here
+    local client = moon.net.connect(("ws://127.0.0.1:%d/ws"):format(port))
+    local server
+    collect(5, function(evs)
+      for _, ev in ipairs(evs) do
+        if ev.type == "open" and ev.conn ~= client then server = ev.conn end
+      end
+      return server ~= nil and #of(evs, "open", client) > 0
+    end)
+    expect(server ~= nil).to_be(true)
+    expect(moon.net.transport(client)).to_be("ws")
+    expect(moon.net.owner(server)).to_be(0)
+
+    moon.net.configure(client, { compress = true })
+    moon.net.configure(server, { compress = true })
+    local world = {}
+    for i = 1, 400 do world[i] = { id = i, kind = "tree", x = i * 16, y = (i * 7) % 300, hp = 100 } end
+    local blob = noise(600 * 1024, 7) -- bigger than the old 256 KB limit, does not compress
+    moon.net.send(server, world)
+    moon.net.send(client, { blob = blob })
+    moon.net.send(client, { t = "small" })
+    local evs = collect(10, function(e) return #of(e, "message", client) >= 1 and #of(e, "message", server) >= 2 end)
+    local to_client, to_server = of(evs, "message", client), of(evs, "message", server)
+    expect(#to_client).to_be(1)
+    expect(to_client[1].data).to_equal(world)
+    expect(#to_server).to_be(2)
+    expect(to_server[1].data.blob == blob).to_be(true)
+    expect(to_server[2].data.t).to_be("small")
+
+    local s, cl = moon.net.stats(server), moon.net.stats(client)
+    -- the world went out deflated, the noise as it was
+    expect(s.wire_out < s.bytes_out / 3).to_be(true)
+    expect(cl.wire_in).to_be(s.wire_out)
+    expect(cl.bytes_in).to_be(s.bytes_out)
+    expect(cl.wire_out).to_be(cl.bytes_out)
+
+    -- the server lowers this peer's limit: a bigger message ends the connection
+    moon.net.configure(server, { max_message = 2048 })
+    moon.net.send(client, noise(4096, 3))
+    evs = collect(5, function(e) return #of(e, "close", server) > 0 and #of(e, "close", client) > 0 end)
+    expect(#of(evs, "close", server)).to_be(1)
+    expect(of(evs, "close", server)[1].reason).to_be("message too large")
+    expect(#of(evs, "close", client)).to_be(1)
+  end)
+end)
+
+describe("netplay seats", function()
+  moon.world.prefab("seat_hero", {
+    apply_input = function(e, input) e.x = e.x + (input.x or 0) end,
+  })
+
+  -- a room taking loopback connections; add() joins a new client (opts: token, device)
+  local function room(def)
+    moon.net.sim(nil, { latency = 0, jitter = 0, loss = 0 }) -- earlier tests leave latency on
+    def.mode = def.mode or "authoritative"
+    def.spawn_player = def.spawn_player or function(r, p) return r.world:spawn("seat_hero", { x = 10 * p.index, y = 0 }) end
+    local host = netplay.host(def)
+    local sessions = {}
+    local events = {}
+    local function add(opts)
+      opts = opts or {}
+      local c, s = moon.net.loopback()
+      host:accept(s)
+      local sess = netplay.session(c, { name = opts.name, token = opts.token })
+      sess.device = opts.device
+      local log = {}
+      events[sess] = log
+      for _, name in ipairs({ "away", "rejoined", "left", "kicked", "joined" }) do
+        sess.on[name] = function(_, a, b) log[#log + 1] = name .. ":" .. tostring(a) .. (b and (":" .. tostring(b)) or "") end
+      end
+      sess:join({ mode = "quick" })
+      sessions[#sessions + 1] = sess
+      return sess
+    end
+    local dt = moon.sys.tick_dt()
+    local function run(ticks)
+      for _ = 1, ticks do
+        netplay.pump()
+        host:update(dt)
+        for _, s in ipairs(sessions) do
+          if s.state == "joined" then s:send_input({}) end
+          s:update(dt)
+        end
+      end
+    end
+    return host, add, run, events
+  end
+
+  local function has(log, item)
+    for _, v in ipairs(log) do if v == item then return true end end
+    return false
+  end
+
+  it("holds a dropped player's seat and entity, and gives them back with the token", function()
+    local host, add, run, events = room({ players = 2, seat_grace = 5 })
+    local a, b = add({ name = "a" }), add({ name = "b" })
+    run(5)
+    expect(a.state).to_be("joined")
+    local seat = host.players[a.index]
+    local hero = seat.entity
+    moon.net.close(a.conn) -- the connection drops, no goodbye
+    run(3)
+    expect(seat.state).to_be("away")
+    expect(host:count()).to_be(1)
+    expect(host:taken()).to_be(2)
+    expect(host:full()).to_be(true)
+    expect(has(events[b], "away:" .. a.index)).to_be(true)
+    expect(host.world:get(hero) ~= nil).to_be(true)
+    -- the room is full while the seat is held
+    local c = add({ name = "c" })
+    run(5)
+    expect(c.state).to_be("rejected")
+    -- back with the token: same seat, same entity
+    local a2 = add({ name = "a", token = a.token })
+    run(8) -- hello, welcome, join, joined, then a full snapshot
+    expect(a2.state).to_be("joined")
+    expect(a2.index).to_be(a.index)
+    expect(a2.resumed).to_be(true)
+    expect(host.players[a.index]).to_be(seat)
+    expect(seat.state).to_be("online")
+    expect(seat.entity).to_be(hero)
+    expect(a2.you).to_be(hero)
+    expect(has(events[b], "rejoined:" .. a.index)).to_be(true)
+  end)
+
+  it("releases a seat after the grace period, and at once on bye", function()
+    local released = {}
+    local host, add, run, events = room({
+      players = 3, seat_grace = 0.25,
+      on_release = function(_, p, reason) released[#released + 1] = p.index .. ":" .. reason end,
+    })
+    local a, b, c = add(), add(), add()
+    run(5)
+    local hero_a, hero_c = host.players[a.index].entity, host.players[c.index].entity
+    moon.net.close(a.conn)
+    run(math.ceil(0.3 / moon.sys.tick_dt()) + 2)
+    expect(host.players[a.index]).to_be(nil)
+    expect(host.world:get(hero_a)).to_be(nil)
+    expect(has(events[b], "left:" .. a.index .. ":timeout")).to_be(true)
+    -- a player who says goodbye frees the seat now
+    c:close()
+    run(2)
+    expect(host.players[c.index]).to_be(nil)
+    expect(host.world:get(hero_c)).to_be(nil)
+    expect(has(events[b], "left:" .. c.index .. ":bye")).to_be(true)
+    expect(table.concat(released, ",")).to_be(a.index .. ":timeout," .. c.index .. ":bye")
+    expect(host:taken()).to_be(1)
+    -- the freed seats are open again
+    local d = add()
+    run(5)
+    expect(d.state).to_be("joined")
+    expect(d.index).to_be(a.index)
+  end)
+
+  it("hands a seat to the same player's new connection and kicks the old one", function()
+    local host, add, run, events = room({ players = 2 })
+    local a = add({ name = "a" })
+    run(5)
+    local seat = host.players[a.index]
+    local a2 = add({ name = "a", token = a.token })
+    run(5)
+    expect(a.state).to_be("kicked")
+    expect(a.reason).to_be("replaced")
+    expect(has(events[a], "kicked:replaced")).to_be(true)
+    expect(a2.state).to_be("joined")
+    expect(host.players[a.index]).to_be(seat)
+    expect(seat.conn ~= nil and host.by_conn[seat.conn]).to_be(seat)
+    expect(host:count()).to_be(1)
+  end)
+
+  it("brings a player back to a held seat by device identity", function()
+    local host, add, run = room({ players = 2, seat_grace = 10 })
+    local dev = "device-key-0123456789abcdef"
+    local a = add({ name = "a", device = dev })
+    local b = add({ name = "b", device = "another-device-key-000000" })
+    run(5)
+    local seat = host.players[a.index]
+    expect(seat.identity ~= nil).to_be(true)
+    expect(seat.identity:sub(1, 2)).to_be("d:")
+    expect(seat.identity:find(dev, 1, true)).to_be(nil) -- only a hash of the key is kept
+    moon.net.close(a.conn)
+    run(3)
+    -- no token (the game restarted), same device: the held seat
+    local a2 = add({ name = "a", device = dev })
+    run(5)
+    expect(a2.state).to_be("joined")
+    expect(a2.index).to_be(a.index)
+    expect(host.players[a.index]).to_be(seat)
+    -- a live seat is not taken over by identity alone (a second window of the same install)
+    local a3 = add({ name = "a", device = dev })
+    run(5)
+    expect(a3.state).to_be("rejected")
+    expect(a2.state).to_be("joined")
+    local _ = b
+  end)
+end)

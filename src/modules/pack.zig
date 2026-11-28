@@ -12,6 +12,7 @@ const std = @import("std");
 const engine = @import("../core/engine.zig");
 const bind = @import("../lua/bind.zig");
 const c = @import("../lua/c.zig");
+const zflate = @import("../core/zflate.zig");
 
 pub const lua_name = "pack";
 
@@ -25,6 +26,8 @@ pub const lua_api = .{
     .patch = patch,
     .base64 = base64Encode,
     .unbase64 = base64Decode,
+    .deflate = deflateFn,
+    .inflate = inflateFn,
 };
 
 pub const lua_docs = .{
@@ -37,7 +40,31 @@ pub const lua_docs = .{
     .patch = .{ "target: table, diff: table", "table", "Apply a diff from `diff` to `target` in place (set values are copied) and return it." },
     .base64 = .{ "bytes: string", "string", "Standard base64 (with padding): binary data inside JSON saves and text protocols." },
     .unbase64 = .{ "text: string", "string", "Decode standard base64. Raises on malformed input." },
+    .deflate = .{ "bytes: string, level?: integer", "string", "Compress bytes as a raw deflate stream (RFC 1951; level 1 fastest .. 9 smallest, default 6). Saves and big payloads; network messages are compressed natively (moon.net.configure compress)." },
+    .inflate = .{ "bytes: string, max?: integer", "string", "Decompress a raw deflate stream. Raises on malformed input or when the result would exceed `max` bytes (default 256 MB)." },
 };
+
+const inflate_default_max: usize = 256 * 1024 * 1024;
+
+fn deflateFn(l: *c.State, bytes: []const u8, level: ?i64) Error!bind.Pushed {
+    const lv: u8 = @intCast(std.math.clamp(level orelse 6, 1, 9));
+    const out = zflate.deflate(engine.gpa, bytes, lv) catch return error.OutOfMemory;
+    defer engine.gpa.free(out);
+    bind.pushStr(l, out);
+    return .{ .n = 1 };
+}
+
+fn inflateFn(l: *c.State, bytes: []const u8, max: ?i64) Error!bind.Pushed {
+    const limit: usize = if (max) |m| @intCast(@max(0, m)) else inflate_default_max;
+    const out = zflate.inflate(engine.gpa, bytes, limit) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooLarge => return bind.fail("inflate: data is larger than {d} bytes", .{limit}),
+        error.Corrupt => return bind.fail("inflate: malformed deflate data", .{}),
+    };
+    defer engine.gpa.free(out);
+    bind.pushStr(l, out);
+    return .{ .n = 1 };
+}
 
 fn base64Encode(l: *c.State, bytes: []const u8) Error!bind.Pushed {
     const enc = std.base64.standard.Encoder;

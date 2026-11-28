@@ -51,15 +51,17 @@ function moon.update(dt)
   session:update(dt)
   local w = session.world
   if joined_ticks > 90 and w:count("hero") == 2 and greetings >= 1 then
+    -- every hero took exactly its 60 steps (the own one once its moving inputs are acknowledged)
     local done = true
-    for _, e in ipairs(w:query("hero")) do
-      if e.steps < 60 then done = false end
+    for _, e in ipairs(w.entities) do
+      if e.prefab == "hero" and e.steps ~= 60 then done = false end
     end
     local me = w:get(session.you)
     if done and me and math.abs(me.x - (20 * session.index + 60)) < 0.5 then
       if name == "bot1" and (session.reconnects or 0) ~= 1 then error("bot1 should have reconnected once") end
       moon.sys.log("info", ("%s: ok (index %d, x %.2f, %d ticks, %d reconnects)"):format(name, session.index, me.x, ticks, session.reconnects or 0))
-      session:close()
+      -- quit without a goodbye: the server holds this seat (and hero) for the other bot's check;
+      -- session:close() would free it at once
       moon.sys.quit(0)
     end
   end

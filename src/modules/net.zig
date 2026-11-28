@@ -25,6 +25,7 @@ const bind = @import("../lua/bind.zig");
 const c = @import("../lua/c.zig");
 const vm = @import("../lua/vm.zig");
 const pack = @import("pack.zig");
+const zflate = @import("../core/zflate.zig");
 
 pub const lua_name = "net";
 
@@ -63,7 +64,7 @@ pub const lua_docs = .{
     .close = .{ "conn: integer", "", "Close a connection (a 'close' event reaches the other side)." },
     .poll = .{ "", "{type: 'open'|'message'|'close'|'room'|'http'|'returned', conn: integer, data?: any, reason?: string, from?: integer}[]", "Events delivered to this VM since the last poll (in arrival order). 'returned': a room ended with this connection in it and handed it back to the main VM." },
     .sim = .{ "conn: integer?, opts: {latency?: number, jitter?: number, loss?: number}", "", "Network simulation (milliseconds; loss 0..1 of unreliable messages) for one connection's incoming events, or the default for new ones with nil." },
-    .stats = .{ "conn: integer", "{bytes_in: integer, bytes_out: integer, msgs_in: integer, msgs_out: integer, open: boolean}?", "Traffic counters of a connection." },
+    .stats = .{ "conn: integer", "{bytes_in: integer, bytes_out: integer, wire_in: integer, wire_out: integer, msgs_in: integer, msgs_out: integer, idle: number, open: boolean}?", "Traffic counters of a connection: bytes_* count message bytes before compression, wire_* as they travel (wire_out grows when the writer thread sends); idle = seconds since anything arrived on a WebSocket (0 for loopback and browser connections)." },
     .assign = .{ "conn: integer, room: integer", "boolean", "Server: route a connection's future events to a room VM (0 = back to the main VM)." },
     .room_start = .{ "kind: string, args?: any", "integer", "Server: run server/rooms/<kind>.lua in a new Lua VM on its own thread. Returns the room id." },
     .room_send = .{ "room: integer, value: any", "boolean", "Main VM to room: a 'room' event with the value." },
@@ -77,7 +78,7 @@ pub const lua_docs = .{
     .send_packed = .{ "conn: integer, bytes: string, opts?: {unreliable?: boolean}", "boolean", "Send bytes that already are a moon.pack value (moon.pack.encode): encode once, send to many." },
     .pending = .{ "conn: integer", "integer", "Bytes queued for the connection and not written to its socket yet (a slow peer's backlog)." },
     .transport = .{ "conn: integer", "'ws'|'web'|'loopback'?", "How the connection travels: desktop WebSocket, browser WebSocket, or in-process loopback." },
-    .configure = .{ "conn: integer?, opts: {max_message?: integer, max_queue?: integer, ping?: number, timeout?: number}", "", "Limits of one connection, or the defaults for new ones with nil: largest incoming message (bytes, server peers; default 1 MB), send backlog before a slow peer is dropped (default 8 MB), seconds idle before a ping (10) and seconds silent before the connection closes (30; 0 = never)." },
+    .configure = .{ "conn: integer?, opts: {max_message?: integer, max_queue?: integer, ping?: number, timeout?: number, compress?: boolean}", "", "Limits of one connection, or the defaults for new ones with nil: largest incoming message (bytes, server peers; default 1 MB), send backlog before a slow peer is dropped (default 8 MB), seconds idle before a ping (10), seconds silent before the connection closes (30; 0 = never), and whether messages of 1 KB and more are deflated (default off: turn it on only when the other side runs moon2d, which inflates them; moon.netplay does after hello/welcome)." },
     .owner = .{ "conn: integer", "integer?", "The VM that receives the connection's events (0 = main VM, else a room id)." },
     .requeue = .{ "conn: integer, events: {type: 'open'|'message'|'close', data?: any, reason?: string}[]", "", "Hand events this VM polled but did not handle to the connection's current owner, ahead of what arrived since (moon.netplay.pump does this when a connection moves mid-batch)." },
 };
@@ -211,10 +212,34 @@ const Limits = struct {
     ping_s: f64 = 10,
     /// seconds without hearing anything before the connection is closed (0 = never)
     timeout_s: f64 = 30,
+    /// deflate outgoing messages of 1 KB and more (only when the other side can inflate them:
+    /// moon.netplay turns it on after both said so in hello / welcome)
+    compress: bool = false,
 };
 var default_limits: Limits = .{};
 
 const client_max_message: usize = 64 * 1024 * 1024;
+
+/// A nanosecond timestamp shared between a connection's threads. wasm32 has no 64-bit atomics,
+/// and the web build has no threads either: a plain value there.
+const SharedTime = if (engine.is_web) struct {
+    raw: i64,
+    const Self = @This();
+    fn init(v: i64) Self {
+        return .{ .raw = v };
+    }
+    fn load(self: *const Self, comptime _: std.builtin.AtomicOrder) i64 {
+        return self.raw;
+    }
+    fn store(self: *Self, v: i64, comptime _: std.builtin.AtomicOrder) void {
+        self.raw = v;
+    }
+    fn cmpxchgStrong(self: *Self, expected: i64, new: i64, comptime _: std.builtin.AtomicOrder, comptime _: std.builtin.AtomicOrder) ?i64 {
+        if (self.raw != expected) return self.raw;
+        self.raw = new;
+        return null;
+    }
+} else std.atomic.Value(i64);
 
 /// One frame waiting for the writer thread.
 const Out = struct { data: []u8, opcode: u8 };
@@ -254,13 +279,16 @@ const Conn = struct {
     writer_thread: ?std.Thread = null,
     mask_prng: std.Random.DefaultPrng = .init(0x77726974),
     /// when anything last arrived (ns, awake clock): the idle timeout
-    last_recv: std.atomic.Value(i64) = .init(0),
+    last_recv: SharedTime = .init(0),
     /// when a closed connection whose threads still run is cut off hard (0 = not closing)
-    close_at: std.atomic.Value(i64) = .init(0),
+    close_at: SharedTime = .init(0),
     bytes_in: std.atomic.Value(usize) = .init(0),
     bytes_out: std.atomic.Value(usize) = .init(0),
     msgs_in: std.atomic.Value(usize) = .init(0),
     msgs_out: std.atomic.Value(usize) = .init(0),
+    /// message bytes as they travel (after compression); bytes_in/out count the values
+    wire_in: std.atomic.Value(usize) = .init(0),
+    wire_out: std.atomic.Value(usize) = .init(0),
 };
 
 fn newConn(kind: ConnKind, owner: u32) !*Conn {
@@ -396,6 +424,7 @@ fn writerMain(cn: *Conn) void {
         }
         std.mem.swap(std.ArrayList(Out), &batch, &cn.queue);
         const stop = cn.stop_writer;
+        const compress = cn.limits.compress;
         cn.q_mutex.unlock(io);
         if (batch.items.len == 0) {
             if (stop) return;
@@ -414,9 +443,17 @@ fn writerMain(cn: *Conn) void {
         var sent_close = false;
         for (batch.items) |o| {
             if (!failed) {
-                writeFrame(cn, o.data, o.opcode, masked) catch {
+                // compressed here, off the room's thread
+                const z = if (compress and o.opcode == 0x2 and o.data.len >= zflate.min_frame_input)
+                    zflate.frame(engine.gpa, o.data) catch null
+                else
+                    null;
+                defer if (z) |b| engine.gpa.free(b);
+                const payload = z orelse o.data;
+                writeFrame(cn, payload, o.opcode, masked) catch {
                     failed = true;
                 };
+                if (o.opcode < 0x8) _ = cn.wire_out.fetchAdd(payload.len, .monotonic);
                 if (o.opcode == 0x8) sent_close = true;
             }
             _ = cn.queued.fetchSub(o.data.len, .monotonic);
@@ -469,14 +506,22 @@ fn startWriter(cn: *Conn) !void {
 fn closeReason(e: anyerror) []const u8 {
     return switch (e) {
         error.EndOfStream, error.ReadFailed, error.ConnectionResetByPeer => "closed",
-        error.MessageTooLarge => "message too large",
+        error.MessageTooLarge, error.TooLarge => "message too large",
+        error.Corrupt => "bad compressed message",
         else => @errorName(e),
     };
 }
 
-/// Read frames until the other side closes: messages (fragments joined, up to `max` bytes) go to
+/// Largest message the connection accepts now (moon.net.configure may change it while it runs):
+/// a server's peers get max_message, clients take up to 64 MB from their server.
+fn maxIn(cn: *Conn) usize {
+    const own = cn.limits.max_message;
+    return if (cn.kind == .ws_peer) own else @max(own, client_max_message);
+}
+
+/// Read frames until the other side closes: messages (fragments joined, up to maxIn bytes) go to
 /// the owner; pings are answered; a close frame is answered and ends the loop.
-fn readLoop(cn: *Conn, r: *std.Io.Reader, max: usize) !void {
+fn readLoop(cn: *Conn, r: *std.Io.Reader) !void {
     var msg: std.ArrayList(u8) = .empty;
     defer msg.deinit(engine.gpa);
     while (true) {
@@ -490,7 +535,7 @@ fn readLoop(cn: *Conn, r: *std.Io.Reader, max: usize) !void {
         if (h1 & 0x80 != 0) mask = (try r.takeArray(4)).*;
         const control = opcode >= 0x8;
         if (control and (len > 125 or !fin)) return error.BadFrame;
-        if (!control and msg.items.len + len > max) return error.MessageTooLarge;
+        if (!control and msg.items.len + len > maxIn(cn)) return error.MessageTooLarge;
         const start = msg.items.len;
         try msg.resize(engine.gpa, start + @as(usize, @intCast(len)));
         try r.readSliceAll(msg.items[start..]);
@@ -513,7 +558,7 @@ fn readLoop(cn: *Conn, r: *std.Io.Reader, max: usize) !void {
             continue;
         }
         if (fin) {
-            deliverMessage(cn, msg.items);
+            try deliverMessage(cn, msg.items, maxIn(cn));
             msg.clearRetainingCapacity();
             // one big message should not pin its buffer for the life of the connection
             if (msg.capacity > 1024 * 1024) msg.clearAndFree(engine.gpa);
@@ -521,9 +566,15 @@ fn readLoop(cn: *Conn, r: *std.Io.Reader, max: usize) !void {
     }
 }
 
-/// A complete message from the network: to the owner's inbox.
-fn deliverMessage(cn: *Conn, bytes: []const u8) void {
-    deliver(cn, .message, engine.gpa.dupe(u8, bytes) catch return, false);
+/// A complete message from the network: to the owner's inbox (inflated when it is a compressed
+/// frame, on the reader's thread). A bad frame ends the connection.
+fn deliverMessage(cn: *Conn, bytes: []const u8, max: usize) zflate.Error!void {
+    _ = cn.wire_in.fetchAdd(bytes.len, .monotonic);
+    const data = if (zflate.isFrame(bytes))
+        try zflate.unframe(engine.gpa, bytes, max)
+    else
+        engine.gpa.dupe(u8, bytes) catch return;
+    deliver(cn, .message, data, false);
 }
 
 // ---------------------------------------------------------------- WebSocket client (desktop)
@@ -648,7 +699,7 @@ fn clientRun(cn: *Conn, url: []const u8) !void {
     try startWriter(cn);
     deliver(cn, .open, &.{}, false);
     // frames from the server (unmasked)
-    try readLoop(cn, r, @max(cn.limits.max_message, client_max_message));
+    try readLoop(cn, r);
 }
 
 // ---------------------------------------------------------------- WebSocket server
@@ -724,7 +775,7 @@ fn peerThread(stream: std.Io.net.Stream) void {
         return;
     };
     deliver(cn, .open, &.{}, false);
-    const reason = if (readLoop(cn, &sr.interface, cn.limits.max_message)) "closed" else |e| closeReason(e);
+    const reason = if (readLoop(cn, &sr.interface)) "closed" else |e| closeReason(e);
     deliverClose(cn, reason);
     stopWriter(cn);
     cn.stream_mutex.lockUncancelable(io);
@@ -968,7 +1019,12 @@ export fn moon_net_event(id: u32, kind: c_int, data: ?[*]const u8, len: u32) voi
     const cn = getConn(id) orelse return;
     switch (kind) {
         0 => deliver(cn, .open, &.{}, false),
-        1 => if (data) |d| deliver(cn, .message, engine.gpa.dupe(u8, d[0..len]) catch return, false),
+        1 => if (data) |d| {
+            deliverMessage(cn, d[0..len], client_max_message) catch |e| {
+                deliverClose(cn, closeReason(e));
+                moon_net_close(cn.id);
+            };
+        },
         else => deliverClose(cn, if (data) |d| d[0..len] else "closed"),
     }
 }
@@ -1069,10 +1125,21 @@ fn sendBytes(cn: *Conn, bytes: []const u8, unreliable: bool) !bool {
         .loopback => {
             const peer = getConn(cn.peer) orelse return false;
             if (!peer.open.load(.acquire)) return false;
+            _ = cn.wire_out.fetchAdd(bytes.len, .monotonic);
+            _ = peer.wire_in.fetchAdd(bytes.len, .monotonic);
             deliver(peer, .message, try engine.gpa.dupe(u8, bytes), unreliable);
         },
         .ws_client, .ws_peer => return enqueue(cn, 0x2, try engine.gpa.dupe(u8, bytes)),
-        .web => if (engine.is_web) moon_net_send(cn.id, bytes.ptr, @intCast(bytes.len)),
+        .web => if (engine.is_web) {
+            const z = if (cn.limits.compress and bytes.len >= zflate.min_frame_input)
+                zflate.frame(engine.gpa, bytes) catch null
+            else
+                null;
+            defer if (z) |b| engine.gpa.free(b);
+            const payload = z orelse bytes;
+            _ = cn.wire_out.fetchAdd(payload.len, .monotonic);
+            moon_net_send(cn.id, payload.ptr, @intCast(payload.len));
+        },
     }
     return true;
 }
@@ -1367,7 +1434,18 @@ fn stats(l: *c.State, id: i64) bind.Pushed {
         c.lua_pushnil(l);
         return .{ .n = 1 };
     };
-    c.lua_createtable(l, 0, 5);
+    c.lua_createtable(l, 0, 8);
+    // seconds since anything arrived on a WebSocket (0 for loopback and browser connections)
+    const idle: f64 = switch (cn.kind) {
+        .ws_client, .ws_peer => blk: {
+            const last = cn.last_recv.load(.monotonic);
+            break :blk if (last == 0) 0 else @as(f64, @floatFromInt(@max(0, nowI64() - last))) / std.time.ns_per_s;
+        },
+        .loopback, .web => 0,
+    };
+    bind.setNum(l, -1, "idle", idle);
+    bind.setInt(l, -1, "wire_in", @intCast(cn.wire_in.load(.monotonic)));
+    bind.setInt(l, -1, "wire_out", @intCast(cn.wire_out.load(.monotonic)));
     bind.setInt(l, -1, "bytes_in", @intCast(cn.bytes_in.load(.monotonic)));
     bind.setInt(l, -1, "bytes_out", @intCast(cn.bytes_out.load(.monotonic)));
     bind.setInt(l, -1, "msgs_in", @intCast(cn.msgs_in.load(.monotonic)));
@@ -1476,6 +1554,7 @@ fn readLimits(l: *c.State, t: c_int, base: Limits) Limits {
         .max_queue = @intFromFloat(std.math.clamp(mq, 64 * 1024, 4 * 1024 * 1024 * 1024)),
         .ping_s = @max(0, bind.fieldNum(l, t, "ping", base.ping_s)),
         .timeout_s = @max(0, bind.fieldNum(l, t, "timeout", base.timeout_s)),
+        .compress = bind.fieldBool(l, t, "compress", base.compress),
     };
 }
 
