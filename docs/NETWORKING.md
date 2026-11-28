@@ -73,14 +73,29 @@ moon2d mygame --net-sim 120ms,20ms,2%     # how it feels on a bad connection
 | `listen(port)` | WebSocket server on `/ws` (desktop and server builds) |
 | `loopback()` | two connected ends in this process: listen servers, single player through the same code, tests |
 | `send(conn, value)` | any Lua value, encoded with `moon.pack` |
-| `poll()` | `open` / `message` / `close` / `room` events since the last poll |
+| `send_packed(conn, bytes)` | bytes that already are a `moon.pack` value: encode once, send to many |
+| `poll()` | `open` / `message` / `close` / `room` / `returned` events since the last poll |
 | `sim(conn or nil, {latency, jitter, loss})` | network simulation on incoming events |
+| `configure(conn or nil, {max_message, max_queue, ping, timeout, compress})` | limits and keepalive of one connection, or the defaults |
+| `stats(conn)` | message and wire byte counters, `idle` seconds |
+| `pending(conn)` / `transport(conn)` / `owner(conn)` | send backlog, `ws` / `web` / `loopback`, the VM that receives its events |
 
 Events wait in a per-VM inbox and are handed out at the start of a tick. Network input therefore
 enters the simulation at a defined point. The connection is reliable and ordered. `loss` drops
 only messages sent with `{ unreliable = true }`.
 
-A peer that sends a message larger than 1 MB is disconnected. This keeps the server stable.
+Each desktop WebSocket has its own writer thread, so `send` never waits for the network:
+
+- **Slow peers.** A peer more than `max_queue` bytes behind (8 MB) is dropped instead of slowing
+  its room down.
+- **Message size.** A server's peers may send messages up to `max_message` (1 MB); bigger ones end
+  the connection. Clients accept up to 64 MB from their server. Fragmented messages are joined.
+- **Keepalive.** An idle connection sends a ping every 10 s and is closed after 30 s of silence.
+- **Compression.** With `compress = true`, messages of 1 KB and more are deflated on the writer
+  thread and inflated on the reader thread (a `0xC1` prefix; MessagePack never uses that byte).
+  `moon.netplay` turns it on when both sides announce it in hello / welcome
+  (`netplay.compress = false` keeps it off). `moon.pack.deflate` / `inflate` compress other data,
+  such as saves.
 
 ## Sync mode 1: authoritative
 
@@ -157,10 +172,64 @@ session:join({ mode = "quick" })
 - **Quick match.** Fills the oldest open public room of the kind, or opens a new one.
 - **Private rooms.** `{ mode = "create" }` opens a private room with a 4-letter code that friends
   join with `{ code = "ABCD" }`.
-- **Seats.** The welcome message carries a seat token. If the connection drops, a session from
-  `connect()` reconnects by itself after a second. The lobby recognizes the token and returns the
-  player to the same seat and entity. Inputs that arrived before the drop still count.
-- **Empty rooms.** An empty room closes after `linger` seconds (30 by default).
+- **Seats.** A seat is `online`, `away` or released. When a connection drops, the seat and its
+  entity are held for `seat_grace` seconds: 60 by default, 30 in persistent rooms, and until the
+  room ends in rollback matches. The others get `away`, then `rejoined` or `left`. A held seat
+  counts as taken, so the room can be full with someone away.
+- **Coming back.** The welcome message carries a seat token. A session from `connect()`
+  reconnects by itself after a second, and the lobby returns it to its seat and entity. Inputs
+  that arrived before the drop still count.
+- **Identity.** Sessions also send this install's device key (prefs `net.device`). The server
+  keeps only a hash of it as the player's identity (`d:...`; `u:<id>` for a signed-in
+  `moon.online` account, whose session is sent only to the server `moon.online` uses). A game
+  restarted without its token gets its away seat back by identity. A connection still holding a
+  seat is replaced (it gets `kicked` with `replaced`) when the same token joins, or the same
+  identity while that connection has gone quiet. A second window of the same install gets its own
+  seat. Pass `connect(url, { device = false })` or a string to change this.
+- **Leaving.** `session:close()` sends `bye`: the seat is freed at once. `def.on_release(room, p,
+  reason)` runs before the entity is removed (return true to keep it).
+- **Room errors.** When a room fails, its players return to the lobby, get `room_lost`, and ask
+  for a room again by themselves.
+- **Empty rooms.** An empty room with no held seats closes after `linger` seconds (30 by default).
+
+## Persistent worlds
+
+A room with `persist = true` (or a table of options) keeps its world on disk:
+
+```lua
+-- server/rooms/world.lua
+return {
+  mode = "authoritative", players = 16,
+  persist = { autosave = 60, save_on_empty = true, pause_when_empty = true, keep_records = true },
+  on_new_world = function(room, seed) ... end,   -- generate a world that has no save yet
+  spawn_player = function(room, p) ... end,      -- a player with no record
+}
+```
+
+```
+moon2d serve mygame --world main [--new-world] [--seed 42]
+```
+
+- **The save.** `worlds/<name>/room.sav` holds the world, `room.state`, the player records,
+  metadata and a content hash. It is written atomically and checksummed, the previous version is
+  kept as `.bak`, and a hash mismatch on load stops the room instead of running a damaged world.
+  Autosaves run on a background thread (`moon.fs.write_save_async`); the save on exit is written at
+  once, also when the server is stopped with Ctrl+C or SIGTERM.
+- **Records.** A player's character is not part of the saved world. When their seat is released,
+  the entity is stashed in the record of their identity (`world:stash(e)`, which runs `on_vanish`
+  instead of `on_destroy`). When that identity joins again, the entity comes back
+  (`world:unstash`, then `def.on_restore(room, p, e, record)`). Players online at a save travel in
+  their records too.
+- **Empty worlds.** With `pause_when_empty` the world does not run while nobody is online.
+  Persistent rooms do not close when empty.
+- **Errors.** A room error keeps the last good save and writes `worlds/<name>/crash-<time>.log`.
+  The lobby restarts the world after 1 s, doubling the wait up to 30 s while it keeps failing.
+  Players who ask meanwhile join as soon as it is back.
+- **Operators.** `server/overrides.lua` returns `{ [kind] = { field = value }, ["*"] = {...} }`,
+  or `function(def, kind, args)`, merged into room definitions (player counts, save intervals...)
+  without changing the game's files.
+- **Tests.** `--test-kill-after-saves N` and `--test-kill-mid-save` exit with code 137 around a
+  world save, as a kill would. `tests/net_persist` uses them.
 
 Optional `server/main.lua` adds lobby hooks:
 
@@ -181,6 +250,8 @@ Listen server (a player hosts, no separate process): create a room in the client
   exactly.
 - `moon2d serve tests/net_rollback --bots 2` runs rollback over real sockets and requires six
   agreeing hash checks.
+- `tests/net_persist` kills a persistent world server after a save and in the middle of one, makes
+  its room fail once, and checks that every restart loads the last complete save.
 - Bots are the game itself, run with `--headless --realtime -- <port> bot<i>`. Make your
   main.lua or a scene act as a bot when it sees those arguments.
 
@@ -198,8 +269,8 @@ For a Linux host:
 zig build server -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe -p out/linux
 ```
 
-This produces a statically linked binary with no libc dependency. The glibc targets do not build,
-because glibc's `<math.h>` rejects the renamed deterministic math functions. Use musl.
+This produces a statically linked binary with no libc dependency. The glibc targets
+(`x86_64-linux-gnu`, `aarch64-linux-gnu`) build too.
 
 Put TLS in a reverse proxy (Caddy, nginx) in front of the server. Browsers on `https://` pages
 must connect with `wss://`. The backend services guide covers deployment.

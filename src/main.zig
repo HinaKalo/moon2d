@@ -8,6 +8,7 @@
 //!   moon2d locale <game> export|import [csv]  translations as one CSV file
 //!   moon2d test <game>                        the game's tests/*.lua and tests/replays/*.rec
 //!   moon2d serve <game> [--port 7777]         the game's server: WebSocket peers, rooms, HTTP
+//!       [--world NAME [--new-world] [--seed N]]  one persistent world room, saved under worlds/NAME/
 //!   moon2d admin <url> <command> [--token T]  a running server's admin routes (stats, users, ban...)
 //!   moon2d manifest <dir> [--version v]       manifest.json (sha256 of every file) for updates
 //!         [--bots N [--bot-frames F]]         ... plus N headless bot clients; exits when they do
@@ -194,6 +195,24 @@ pub fn main(init: std.process.Init) u8 {
                 log.err("--port expects a number", .{});
                 return 1;
             };
+        } else if (std.mem.eql(u8, a, "--world")) {
+            opts.world = next(argv, &i, a) orelse return 1;
+        } else if (std.mem.eql(u8, a, "--new-world")) {
+            opts.new_world = true;
+        } else if (std.mem.eql(u8, a, "--seed")) {
+            const v = next(argv, &i, a) orelse return 1;
+            opts.world_seed = std.fmt.parseInt(i64, v, 10) catch {
+                log.err("--seed expects a number", .{});
+                return 1;
+            };
+        } else if (std.mem.eql(u8, a, "--test-kill-after-saves")) {
+            const v = next(argv, &i, a) orelse return 1;
+            opts.test_kill_after_saves = std.fmt.parseInt(u32, v, 10) catch {
+                log.err("--test-kill-after-saves expects a number", .{});
+                return 1;
+            };
+        } else if (std.mem.eql(u8, a, "--test-kill-mid-save")) {
+            opts.test_kill_mid_save = true;
         } else if (std.mem.eql(u8, a, "--tool")) {
             opts.tool = next(argv, &i, a) orelse return 1;
             opts.headless = true;

@@ -5,6 +5,8 @@ const log = @import("../core/log.zig");
 const web = @import("../core/web.zig");
 const bind = @import("../lua/bind.zig");
 const c = @import("../lua/c.zig");
+const vm = @import("../lua/vm.zig");
+const jobs = @import("../core/jobs.zig");
 
 pub const lua_name = "fs";
 
@@ -14,6 +16,7 @@ pub const lua_api = .{
     .is_dir = isDir,
     .list = list,
     .write_save = writeSave,
+    .write_save_async = writeSaveAsync,
     .read_save = readSave,
     .save_exists = saveExists,
     .remove_save = removeSave,
@@ -31,6 +34,7 @@ pub const lua_docs = .{
     .is_dir = .{ "path: string", "boolean", "Path is a directory." },
     .list = .{ "dir?: string", "{name: string, dir: boolean}[]", "Entries of a game directory (merged over all mounts, sorted)." },
     .write_save = .{ "name: string, data: string", "boolean, string?", "Atomically write a save file (checksummed; the previous version is kept as .bak)." },
+    .write_save_async = .{ "name: string, data: string, callback?: fun(ok: boolean, err?: string)", "integer", "write_save on a background thread (no hitch for big saves); `callback(ok, err)` runs at the start of a later tick. Saves still queued at exit are written before the program ends. Returns the job id." },
     .read_save = .{ "name: string", "string?, boolean|string", "Read a save: data and whether it came from the backup, or nil and an error." },
     .save_exists = .{ "name: string", "boolean", "Save file exists." },
     .remove_save = .{ "name: string", "", "Delete a save (and its backup)." },
@@ -110,6 +114,62 @@ fn writeSave(l: *c.State, name: []const u8, data: []const u8) bind.Pushed {
     web.syncSaves();
     c.lua_pushboolean(l, 1);
     return .{ .n = 1 };
+}
+
+const SaveJob = struct {
+    job: jobs.Job,
+    name: []u8,
+    data: []u8,
+    err: ?anyerror = null,
+    callback: bind.Ref = .{},
+
+    fn destroy(s: *SaveJob) void {
+        engine.gpa.free(s.name);
+        engine.gpa.free(s.data);
+        engine.gpa.destroy(s);
+    }
+};
+
+fn saveWork(job: *jobs.Job) void {
+    const s: *SaveJob = @fieldParentPtr("job", job);
+    engine.vfs.saveWrite(s.name, s.data) catch |e| {
+        s.err = e;
+    };
+}
+
+fn saveDeliver(job: *jobs.Job, maybe_l: ?*c.State) anyerror!void {
+    const s: *SaveJob = @fieldParentPtr("job", job);
+    const l = maybe_l orelse {
+        s.destroy();
+        return;
+    };
+    defer {
+        s.callback.release(l);
+        s.destroy();
+    }
+    if (s.err) |e| log.err("save '{s}' failed: {s}", .{ s.name, @errorName(e) }) else web.syncSaves();
+    if (!s.callback.valid()) return;
+    _ = s.callback.push(l);
+    c.lua_pushboolean(l, @intFromBool(s.err == null));
+    if (s.err) |e| bind.pushStr(l, @errorName(e)) else c.lua_pushnil(l);
+    try vm.pcall(l, 2, 0);
+}
+
+fn writeSaveAsync(l: *c.State, name: []const u8, data: []const u8, cb: bind.Index) !c.Integer {
+    const a = engine.gpa;
+    const s = try a.create(SaveJob);
+    s.* = .{ .job = .{ .work = saveWork, .deliver = saveDeliver, .must_finish = true }, .name = &.{}, .data = &.{} };
+    errdefer a.destroy(s);
+    s.name = try a.dupe(u8, name);
+    errdefer a.free(s.name);
+    s.data = try a.dupe(u8, data);
+    errdefer a.free(s.data);
+    switch (c.lua_type(l, cb.idx)) {
+        c.TFUNCTION => s.callback = bind.Ref.create(l, cb.idx),
+        c.TNIL, c.TNONE => {},
+        else => return bind.fail("fs.write_save_async: callback must be a function", .{}),
+    }
+    return @intCast(jobs.submit(&s.job));
 }
 
 fn readSave(l: *c.State, name: []const u8) bind.Pushed {

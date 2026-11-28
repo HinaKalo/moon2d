@@ -679,9 +679,155 @@ function M.host(def, opts)
     h.world = moon.world.new(type(def.world) == "table" and def.world or {})
     if def.level then h.level = moon.level.load(h.world, def.level) end
   end
+  h.persist = M.persist_opts(def)
+  local fresh = false
+  if h.persist then
+    h.world_name = tostring(opts.world or def.world_name or h.kind):gsub("[^%w_%-]", "_")
+    h.records, h.since_save, h.saves = {}, 0, 0
+    if opts.new or not h:load_save() then
+      fresh = true
+      h.seed = opts.seed or def.seed or tonumber(moon.crypto.token(3), 16)
+      h.created = M.wall_time()
+      if def.on_new_world then def.on_new_world(h, h.seed) end
+      moon.sys.log("info", ("room %d: new world '%s' (seed %d)"):format(h.id, h.world_name, h.seed))
+    end
+  end
   if def.on_start then def.on_start(h) end
+  -- a new world exists on disk from the start
+  if fresh then h:save() end
   M.hosts[#M.hosts + 1] = h
   return h
+end
+
+-- ------------------------------------------------------------------ persistent rooms
+
+---Seconds since 1970 where the platform has a clock (record times, save metadata).
+function M.wall_time()
+  return os.time and os.time() or math.floor(moon.net.now())
+end
+
+local persist_defaults = { autosave = 60, save_on_empty = true, pause_when_empty = true, keep_records = true, verify = true, async = true }
+
+---The persistence options of a room definition, or nil. def.persist = true, or a table:
+---  autosave = seconds between saves while players are in (60; 0 = only on empty and on exit)
+---  save_on_empty = save when the last player leaves (true)
+---  pause_when_empty = the world does not run while nobody is online (true)
+---  keep_records = a player's character is kept when their seat is released, and comes back when
+---    the same identity joins again (true)
+---  verify = check the save's content hash when loading (true)
+---  async = write saves on a background thread (true; the save on exit is always written at once)
+function M.persist_opts(def)
+  local p = def.persist
+  if not p then return nil end
+  local out = {}
+  for k, v in pairs(persist_defaults) do out[k] = v end
+  if type(p) == "table" then
+    for k, v in pairs(p) do out[k] = v end
+  end
+  return out
+end
+
+local SAVE_VERSION = 1
+
+---Where this room's world is saved: worlds/<name>/room.sav (a moon.fs save: checksummed, atomic,
+---with the previous version kept as .bak).
+function Host:save_path()
+  return "worlds/" .. self.world_name .. "/room.sav"
+end
+
+---What a save holds: the world (players' entities left out: they travel in their records, since no
+---seat owns them after a restart), the room state, the records, metadata and the content hash.
+function Host:save_payload()
+  local records = moon.pack.copy(self.records or {})
+  local world = self.world and self.world:save() or nil
+  if world then
+    local seat_of = {}
+    for _, p in pairs(self.players) do
+      if p.entity then seat_of[p.entity] = p end
+    end
+    local keep = {}
+    for _, d in ipairs(world.entities) do
+      local p = seat_of[d.id]
+      if not p then
+        keep[#keep + 1] = d
+      elseif p.identity and self.persist.keep_records then
+        local r = records[p.identity] or {}
+        r.entity, r.name, r.seen = d, p.name, M.wall_time()
+        records[p.identity] = r
+      end
+    end
+    world.entities = keep
+  end
+  local body = { world = world, state = self.state, records = records }
+  return {
+    v = SAVE_VERSION, kind = self.kind, name = self.world_name, seed = self.seed, created = self.created,
+    saved = M.wall_time(), tick = self.tick, time = self.time, body = body, hash = moon.pack.hash(body),
+  }
+end
+
+---Save the world now: in the background (persist.async), or at once with sync = true. Returns the
+---content hash of what is being written.
+function Host:save(sync)
+  if not self.persist then return nil end
+  local payload = self:save_payload()
+  local bytes = moon.pack.deflate(moon.pack.encode(payload, { skip = true }), 3)
+  local path = self:save_path()
+  self.since_save = 0
+  self.saves = self.saves + 1
+  self.last_save_hash = payload.hash
+  moon.sys.log("info", ("room %d: saving world '%s' #%d (%d bytes, hash %016x)"):format(self.id, self.world_name, self.saves, #bytes, payload.hash))
+  if self.on_saving then self.on_saving(self, payload.hash) end
+  if sync or not self.persist.async then
+    local ok, err = moon.fs.write_save(path, bytes)
+    if not ok then moon.sys.log("err", ("room %d: saving world '%s' failed: %s"):format(self.id, self.world_name, tostring(err))) end
+    if self.on_saved then self.on_saved(self, payload.hash, ok) end
+  else
+    self.saving = true
+    moon.fs.write_save_async(path, bytes, function(ok, err)
+      self.saving = false
+      if not ok then moon.sys.log("err", ("room %d: saving world '%s' failed: %s"):format(self.id, self.world_name, tostring(err))) end
+      if self.on_saved then self.on_saved(self, payload.hash, ok) end
+    end)
+  end
+  return payload.hash
+end
+
+---Load the saved world, if there is one. Returns false when there is no save; raises when the save
+---cannot be read or fails verification (the room does not start on a damaged world).
+function Host:load_save()
+  local path = self:save_path()
+  if not moon.fs.save_exists(path) then return false end
+  local bytes, from_backup = moon.fs.read_save(path)
+  if not bytes then error(("room: world save '%s' cannot be read: %s"):format(path, tostring(from_backup)), 0) end
+  local ok, payload = pcall(function() return moon.pack.decode(moon.pack.inflate(bytes)) end)
+  if not ok or type(payload) ~= "table" or type(payload.body) ~= "table" then
+    error(("room: world save '%s' is damaged: %s"):format(path, tostring(ok and "no content" or payload)), 0)
+  end
+  if self.persist.verify and moon.pack.hash(payload.body) ~= payload.hash then
+    error(("room: world save '%s' failed verification (content hash differs)"):format(path), 0)
+  end
+  local body = payload.body
+  if body.world and self.world then self.world:load(body.world) end
+  if body.state ~= nil then self.state = body.state end
+  self.records = body.records or {}
+  self.tick, self.time = payload.tick or 0, payload.time or 0
+  self.seed, self.created = payload.seed, payload.created
+  self.loaded_hash = payload.hash
+  moon.sys.log("info", ("room %d: loaded world '%s' (hash %016x, tick %d%s)"):format(
+    self.id, self.world_name, payload.hash, self.tick, from_backup == true and ", from the backup" or ""))
+  if self.def.on_load_world then self.def.on_load_world(self, payload) end
+  return true
+end
+
+---After an error the room keeps its last good save and writes worlds/<name>/crash-<time>.log.
+function Host:write_crash_log(reason)
+  if not self.persist then return end
+  local name = ("worlds/%s/crash-%d.log"):format(self.world_name, M.wall_time())
+  local text = ("room %d (%s), world '%s'\ntick %d, %d players online\nlast save hash %s\n\n%s\n"):format(
+    self.id, self.kind, self.world_name, self.tick, self:count(),
+    self.last_save_hash and ("%016x"):format(self.last_save_hash) or "none", tostring(reason))
+  moon.fs.write_raw(name, text)
+  moon.sys.log("err", ("room %d: crash log written to %s"):format(self.id, name))
 end
 
 ---Seconds a dropped player's seat (and entity) is held for a reconnect: def.seat_grace, else 30 in
@@ -779,7 +925,17 @@ function Host:join(conn, info)
   self.by_conn[conn] = p
   M.route(conn, self)
   moon.net.send(conn, { t = "joined", room = self.id, index = index, mode = self.mode, code = self.code })
-  if self.world and self.def.spawn_player then
+  -- a returning player of a persistent room gets their character back
+  local record = self.persist and info.identity and self.records[info.identity]
+  if self.world and record and record.entity then
+    local e = self.world:unstash(record.entity)
+    record.entity = nil
+    if e then
+      p.entity, e.owner = e.id, p.index
+      if self.def.on_restore then self.def.on_restore(self, p, e, record) end
+    end
+  end
+  if self.world and not p.entity and self.def.spawn_player then
     local e = self.def.spawn_player(self, p)
     p.entity = e and e.id
     if e then e.owner = p.index end
@@ -812,7 +968,10 @@ function Host:leave(p, reason)
     self:broadcast({ t = "away", index = p.index })
     if self.on_seat_away then self.on_seat_away(self, p) end
   end
-  if self.on_empty and self:count() == 0 then self.on_empty(self) end
+  if self:count() == 0 then
+    if self.persist and self.persist.save_on_empty then self:save() end
+    if self.on_empty then self.on_empty(self) end
+  end
 end
 
 ---Free a seat for good: def.on_release(room, p, reason) runs first (it may keep or store the
@@ -828,6 +987,16 @@ function Host:release(p, reason)
   self.players[p.index] = nil
   p.state, p.connected = "released", false
   local keep = self.def.on_release and self.def.on_release(self, p, reason)
+  -- persistent rooms keep the character in the player's record
+  if not keep and self.persist and self.persist.keep_records and p.identity and p.entity and self.world then
+    local e = self.world:get(p.entity)
+    if e and not e._dead then
+      local r = self.records[p.identity] or {}
+      r.entity, r.name, r.seen = self.world:stash(e, "logout"), p.name, M.wall_time()
+      self.records[p.identity] = r
+      keep = true
+    end
+  end
   if not keep and not self.def.keep_entities and p.entity and self.world then
     local e = self.world:get(p.entity)
     if e then e:kill() end
@@ -985,6 +1154,13 @@ function Host:update(dt)
     for _, p in pairs(self.players) do
       if p.state == "away" and self.time - p.away_since >= self.seat_grace then self:release(p, "timeout") end
     end
+  end
+  if self.persist then
+    -- an empty persistent world waits for its players
+    if self.persist.pause_when_empty and self:count() == 0 then return end
+    self.since_save = self.since_save + dt
+    local every = self.persist.autosave
+    if every and every > 0 and self.since_save >= every and not self.saving then self:save() end
   end
   if self.world then
     -- every input a client sent is applied exactly once (its prediction replays the same ones);

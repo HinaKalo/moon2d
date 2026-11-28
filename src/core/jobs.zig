@@ -26,6 +26,8 @@ pub const Job = struct {
     gen: u32 = 0,
     /// the VM that submitted it (0 = main VM, else a room id)
     owner: u32 = 0,
+    /// runs even when it is still queued at shutdown (save writes)
+    must_finish: bool = false,
     next: ?*Job = null,
 };
 
@@ -245,9 +247,10 @@ pub fn shutdown() void {
     cond.broadcast(io);
     for (workers[0..worker_count]) |w| if (w) |t| t.join();
     worker_count = 0;
-    // queued but never started
+    // queued but never started: saves are written now, the rest is dropped
     while (queue_head) |j| {
         queue_head = j.next;
+        if (j.must_finish) if (j.work) |w| w(j);
         complete(j);
     }
     queue_tail = null;

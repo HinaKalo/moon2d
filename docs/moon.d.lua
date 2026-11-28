@@ -953,6 +953,13 @@ function moon.fs.list(dir) end
 ---@return boolean, string?
 function moon.fs.write_save(name, data) end
 
+---write_save on a background thread (no hitch for big saves); `callback(ok, err)` runs at the start of a later tick. Saves still queued at exit are written before the program ends. Returns the job id.
+---@param name string
+---@param data string
+---@param callback? fun(ok: boolean, err?: string)
+---@return integer
+function moon.fs.write_save_async(name, data, callback) end
+
 ---Read a save: data and whether it came from the backup, or nil and an error.
 ---@param name string
 ---@return string?, boolean|string

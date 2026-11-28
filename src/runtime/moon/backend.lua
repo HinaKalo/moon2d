@@ -166,7 +166,7 @@ function M.handle(ev)
   end
   local ok, out = xpcall(route.handler, debug.traceback, req, res)
   if not ok then
-    moon.sys.log("error", "route " .. route.name .. ": " .. tostring(out))
+    moon.sys.log("err", "route " .. route.name .. ": " .. tostring(out))
     res = setmetatable({ _status = 500, _headers = res._headers, _body = "" }, Res)
     res:error(500, "internal error")
   elseif not res._sent and out ~= nil then

@@ -485,3 +485,139 @@ describe("netplay seats", function()
     local _ = b
   end)
 end)
+
+describe("netplay persistent rooms", function()
+  local log = {}
+  moon.world.prefab("pr_hero", {
+    apply_input = function(e, input) e.x = e.x + (input.x or 0) end,
+    on_destroy = function(e) log[#log + 1] = "destroy" .. e.id end,
+    on_vanish = function(e, why) log[#log + 1] = "vanish:" .. why end,
+  })
+  moon.world.prefab("pr_tree", {})
+
+  local function def(extra)
+    local d = {
+      mode = "authoritative", players = 2, persist = { autosave = 0, async = false },
+      spawn_player = function(r, p) return r.world:spawn("pr_hero", { x = 5, y = 0 }) end,
+      on_new_world = function(r, seed)
+        r.state.seed_seen = seed
+        for i = 1, 3 do r.world:spawn("pr_tree", { x = i * 10, y = 0 }) end
+      end,
+    }
+    for k, v in pairs(extra or {}) do d[k] = v end
+    return d
+  end
+
+  -- join a loopback client with a device key and run until it is in
+  local function join(host, device, sessions)
+    local c, s = moon.net.loopback()
+    host:accept(s)
+    local sess = netplay.session(c, { name = "p" })
+    sess.device = device
+    sess:join({ mode = "quick" })
+    sessions[#sessions + 1] = sess
+    return sess
+  end
+
+  local function run(host, sessions, ticks, input)
+    local dt = moon.sys.tick_dt()
+    for _ = 1, ticks do
+      netplay.pump()
+      host:update(dt)
+      for _, s in ipairs(sessions) do
+        if s.state == "joined" then s:send_input(input or {}) end
+        s:update(dt)
+      end
+    end
+  end
+
+  it("saves the world, state and a departed player's character, and loads them back", function()
+    moon.net.sim(nil, { latency = 0, jitter = 0, loss = 0 })
+    local sessions = {}
+    local h1 = netplay.host(def(), { world = "ptest_a", new = true, seed = 99 })
+    expect(h1.state.seed_seen).to_be(99)
+    expect(h1.world:count("pr_tree")).to_be(3)
+    local a = join(h1, "persist-device-aaaaaaaaaaaa", sessions)
+    run(h1, sessions, 10)
+    run(h1, sessions, 7, { x = 1 })
+    run(h1, sessions, 5)
+    local seat = h1.players[a.index]
+    local hero = h1.world:get(seat.entity)
+    local x = hero.x
+    expect(x > 5).to_be(true)
+    h1.state.score = 42
+    a:close() -- bye: the seat is released, the character goes into the record
+    run(h1, sessions, 3)
+    expect(h1.world:count("pr_hero")).to_be(0)
+    expect(log[#log]).to_be("vanish:logout") -- stashed, not destroyed
+    expect(h1.records[seat.identity].entity.x).to_be(x)
+    local hash = h1:save(true)
+
+    local h2 = netplay.host(def(), { world = "ptest_a" })
+    expect(h2.loaded_hash).to_be(hash)
+    expect(h2.seed).to_be(99)
+    expect(h2.state.score).to_be(42)
+    expect(h2.world:count("pr_tree")).to_be(3)
+    expect(h2.world:count("pr_hero")).to_be(0)
+    -- the same player comes back: their character, where they left it
+    local sessions2 = {}
+    local b = join(h2, "persist-device-aaaaaaaaaaaa", sessions2)
+    run(h2, sessions2, 10)
+    expect(b.state).to_be("joined")
+    local back = h2.world:get(h2.players[b.index].entity)
+    expect(back.prefab).to_be("pr_hero")
+    expect(back.x).to_be(x)
+    expect(h2.records[h2.players[b.index].identity].entity).to_be(nil)
+    -- someone else gets a new character
+    local c = join(h2, "persist-device-bbbbbbbbbbbb", sessions2)
+    run(h2, sessions2, 10)
+    expect(h2.world:get(h2.players[c.index].entity).x).to_be(5)
+  end)
+
+  it("keeps an online player's character in their record, not in the world", function()
+    local sessions = {}
+    local h1 = netplay.host(def(), { world = "ptest_b", new = true })
+    local a = join(h1, "persist-device-cccccccccccc", sessions)
+    run(h1, sessions, 10)
+    run(h1, sessions, 4, { x = 1 })
+    run(h1, sessions, 4)
+    local x = h1.world:get(h1.players[a.index].entity).x
+    h1:save(true) -- e.g. the server stops while they play
+    local h2 = netplay.host(def(), { world = "ptest_b" })
+    expect(h2.world:count("pr_hero")).to_be(0)
+    local sessions2 = {}
+    local b = join(h2, "persist-device-cccccccccccc", sessions2)
+    run(h2, sessions2, 10)
+    expect(h2.world:get(h2.players[b.index].entity).x).to_be(x)
+  end)
+
+  it("refuses a save whose content does not match its hash, and starts afresh on request", function()
+    local h1 = netplay.host(def(), { world = "ptest_c", new = true })
+    local payload = h1:save_payload()
+    payload.body.state.cheat = true -- changed after the hash was taken
+    moon.fs.write_save(h1:save_path(), moon.pack.deflate(moon.pack.encode(payload)))
+    expect(function() netplay.host(def(), { world = "ptest_c" }) end).to_throw("verification")
+    local h2 = netplay.host(def(), { world = "ptest_c", new = true })
+    expect(h2.state.cheat).to_be(nil)
+    expect(h2.world:count("pr_tree")).to_be(3)
+  end)
+
+  it("pauses an empty world and saves when the last player leaves", function()
+    local saved = 0
+    local sessions = {}
+    local h = netplay.host(def({ persist = { autosave = 0.1, async = false } }), { world = "ptest_d", new = true })
+    h.on_saved = function() saved = saved + 1 end
+    local t0 = h.world.tick
+    run(h, sessions, 20)
+    expect(h.world.tick).to_be(t0) -- nobody online: the world does not run
+    expect(saved).to_be(0)
+    local a = join(h, "persist-device-dddddddddddd", sessions)
+    run(h, sessions, 30)
+    expect(h.world.tick > t0).to_be(true)
+    expect(saved >= 2).to_be(true) -- autosaves every 0.1 s while someone plays
+    local before = saved
+    moon.net.close(a.conn) -- drops (seat held): the room is empty now
+    run(h, sessions, 3)
+    expect(saved).to_be(before + 1)
+  end)
+end)

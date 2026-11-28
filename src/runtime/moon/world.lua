@@ -268,6 +268,14 @@ function Entity:remove(comp)
   return self
 end
 
+---Take the entity out of the world without destroying it (a player logging off, a creature put
+---away): at the end of the tick on_vanish(reason) runs instead of on_destroy.
+function Entity:vanish(reason)
+  if self._dead then return end
+  rawset(self, "_vanish", reason or "vanish")
+  self:kill()
+end
+
 ---Destroy the entity at the end of the current tick (on_destroy runs then).
 function Entity:kill()
   if self._dead then return end
@@ -482,7 +490,12 @@ function World:flush()
   local dead = self.to_kill
   self.to_kill = {}
   for _, e in ipairs(dead) do
-    if e.on_destroy then e:on_destroy() end
+    local gone = rawget(e, "_vanish")
+    if gone then
+      if e.on_vanish then e:on_vanish(gone) end
+    elseif e.on_destroy then
+      e:on_destroy()
+    end
     if e._body and self.physics then self.physics:remove(e._body) end
     rawset(e, "_body", nil)
     if self.space then self.space:remove(e.id) end
@@ -1397,6 +1410,32 @@ local function entity_data(e, filter)
   return out
 end
 M.entity_data = entity_data
+
+---Plain data of an entity (its saved fields), which then vanishes (on_vanish, not on_destroy):
+---keep the data (a player's record) and bring the entity back later with unstash.
+function World:stash(e, reason)
+  if type(e) ~= "table" then e = self:get(e) end
+  if not e or e._dead then return nil end
+  local data = pack.copy(entity_data(e, "save"))
+  e:vanish(reason or "stash")
+  return data
+end
+
+---Bring back an entity from stash data: the same id when it is free, else a new one. Runs
+---on_unstash(e) when the prefab has it, else on_load(e). Returns the entity.
+function World:unstash(data)
+  if type(data) ~= "table" or not data.prefab then return nil end
+  local e = pack.copy(data)
+  if not e.id or self.by_id[e.id] then e.id = self.next_id end
+  if e.id >= self.next_id then self.next_id = e.id + 1 end
+  self.entities[#self.entities + 1] = e
+  self.by_id[e.id] = e
+  prepare(self, e)
+  self:_refresh(e)
+  if self.space then self.space:add(e) end
+  if e.on_unstash then e:on_unstash() elseif e.on_load then e:on_load() end
+  return e
+end
 
 ---All saved data of the world as plain tables (for moon.save / moon.pack).
 function World:save()

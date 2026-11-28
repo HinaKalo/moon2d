@@ -405,6 +405,17 @@ pub const Vfs = struct {
         };
     }
 
+    /// Tests of crash safety (moon2d serve --test-kill-after-saves N / --test-kill-mid-save): the
+    /// process exits with code 137, as if killed, around a save under worlds/.
+    pub var test_kill_after_saves: u32 = 0;
+    pub var test_kill_mid_save: bool = false;
+    var world_saves: u32 = 0;
+
+    fn testKill(what: []const u8, name: []const u8) noreturn {
+        std.debug.print("test: killed {s} '{s}'\n", .{ what, name });
+        std.process.exit(137);
+    }
+
     /// Atomic checksummed write: data -> name.tmp, name -> name.bak, name.tmp -> name.
     pub fn saveWrite(self: *Vfs, raw_name: []const u8, data: []const u8) !void {
         self.lockSaves();
@@ -430,11 +441,17 @@ pub const Vfs = struct {
             // on disk before it replaces the old file (a crash leaves the old one or the new one)
             if (!is_emscripten) file.sync(self.io) catch {};
         }
+        const world_save = std.mem.startsWith(u8, name, "worlds/");
+        if (world_save and test_kill_mid_save) testKill("in the middle of saving", name);
         if (dir.statFile(self.io, name, .{})) |_| {
             dir.deleteFile(self.io, bak) catch {};
             try dir.rename(name, dir, bak, self.io);
         } else |_| {}
         try dir.rename(tmp, dir, name, self.io);
+        if (world_save and test_kill_after_saves > 0) {
+            world_saves += 1;
+            if (world_saves >= test_kill_after_saves) testKill("after saving", name);
+        }
     }
 
     pub const SaveRead = struct { data: []u8, from_backup: bool };

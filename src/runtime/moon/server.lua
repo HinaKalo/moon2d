@@ -13,7 +13,7 @@
 
 -- tokens: seat token -> room id (a held or taken seat); away: identity -> room id (a seat held for a
 -- player who dropped: a new connection with that identity goes back to it)
-local M = { peers = {}, rooms = {}, codes = {}, tokens = {}, away = {}, placed = {} }
+local M = { peers = {}, rooms = {}, codes = {}, tokens = {}, away = {}, placed = {}, waiting = {} }
 
 local netplay = require("moon.netplay")
 
@@ -46,6 +46,7 @@ function lobby.on_event(_, ev)
   elseif ev.type == "close" then
     M.peers[ev.conn] = nil
     M.placed[ev.conn] = nil
+    M.waiting[ev.conn] = nil
   elseif ev.type == "returned" then
     -- its room ended (an error): the peer is the lobby's again and may ask for a room
     local p = M.placed[ev.conn]
@@ -85,6 +86,21 @@ function M.handle(peer, m)
     if where and M.rooms[where] then M.place(peer, M.rooms[where]) end
   elseif m.t == "join" and peer.state == "ready" then
     local room
+    if M.world_name and not m.code and m.mode ~= "create" then
+      -- serve --world: everyone plays in the persistent world
+      room = M.world_room and M.rooms[M.world_room]
+      if not room then
+        -- restarting after an error: placed as soon as it is back
+        M.waiting[peer.conn] = true
+        return
+      end
+      if (room.taken or room.count) >= room.max then
+        moon.net.send(peer.conn, { t = "reject", reason = "world full" })
+        return
+      end
+      M.place(peer, room)
+      return
+    end
     if m.code then
       room = M.rooms[M.codes[m.code:upper()] or -1]
       if not room then
@@ -119,6 +135,36 @@ function M.open_room(kind, private)
   if code then M.codes[code] = id end
   moon.sys.log("info", ("room %d (%s)%s opened"):format(id, kind, code and (" code " .. code) or ""))
   return r
+end
+
+---serve --world NAME: the persistent world room (kind conf server.world_room, default "world").
+---new = start it afresh (--new-world: only the first time, never on a restart after an error).
+function M.open_world(new)
+  local kind = conf().world_room or "world"
+  local max = conf().players or 16
+  local id = moon.net.room_start(kind, { world = M.world_name, new = new or nil, seed = M.world_seed, max = max })
+  local r = { id = id, kind = kind, world = true, count = 0, taken = 0, max = max, opened = moon.net.now() }
+  M.rooms[id] = r
+  M.world_room = id
+  moon.sys.log("info", ("room %d (%s) runs world '%s'"):format(id, kind, M.world_name))
+  -- peers that asked while it was restarting
+  for conn in pairs(M.waiting) do
+    local peer = M.peers[conn]
+    if peer and peer.state == "ready" then M.place(peer, r) end
+  end
+  M.waiting = {}
+  return r
+end
+
+-- the world room ended: after an error it comes back, waiting longer each time it fails quickly
+local function world_closed(r)
+  if M.world_room ~= r.id then return end
+  M.world_room = nil
+  if M.stopping then return end
+  local ran = moon.net.now() - (r.opened or 0)
+  M.world_backoff = (ran > 60 or not M.world_backoff) and 1 or math.min(30, M.world_backoff * 2)
+  M.world_restart_at = moon.net.now() + M.world_backoff
+  moon.sys.log("warn", ("world '%s' stopped%s; restarting in %d s"):format(M.world_name, r.crashed and " after an error" or "", M.world_backoff))
 end
 
 function M.place(peer, room)
@@ -170,7 +216,8 @@ function M.start(port)
     elseif ev.type == "room" then
       local r = M.rooms[ev.from]
       local d = ev.data or {}
-      if r and d.t == "count" then r.count, r.taken, r.started = d.count, d.taken or d.count, d.started end
+      if r and d.t == "count" then r.count, r.taken, r.started, r.max = d.count, d.taken or d.count, d.started, d.max or r.max end
+      if r and d.t == "crashed" then r.crashed = true end
       if d.t == "gone" then M.placed[d.conn] = nil end
       if d.t == "away" and d.identity then M.away[d.identity] = ev.from end
       if d.t == "back" and d.identity then M.away[d.identity] = nil end
@@ -184,16 +231,27 @@ function M.start(port)
         -- seats of a room that ended are gone with it
         for k, id in pairs(M.tokens) do if id == ev.from then M.tokens[k] = nil end end
         for k, id in pairs(M.away) do if id == ev.from then M.away[k] = nil end end
+        if r.world then world_closed(r) end
       end
       if custom.on_room then custom.on_room(ev.from, d) end
     else
       lobby.on_event(nil, ev)
     end
   end
+  local sopts = moon._serve_opts or {}
+  if sopts.world then
+    M.world_name, M.world_seed = sopts.world, sopts.seed
+    M.open_world(sopts.new_world)
+  end
   function moon.update(dt)
     netplay.pump()
+    if M.world_restart_at and moon.net.now() >= M.world_restart_at then
+      M.world_restart_at = nil
+      M.open_world(false)
+    end
     if custom.on_tick then custom.on_tick(dt) end
   end
+  function moon.quit() M.stopping = true end
   moon.sys.log("info", "server ready")
 end
 
@@ -203,8 +261,22 @@ function M.room_main(room)
   local args = moon.pack.decode(room.args)
   local path = "server/rooms/" .. room.kind .. ".lua"
   local def = moon.fs.exists(path) and assert(loadfile(path))() or { mode = "authoritative" }
+  -- server/overrides.lua (optional, for whoever runs the server): { [kind] = { field = value },
+  -- ["*"] = {...} } merged into room definitions, or function(def, kind, args)
+  if moon.fs.exists("server/overrides.lua") then
+    local o = assert(loadfile("server/overrides.lua"))()
+    if type(o) == "function" then
+      o(def, room.kind, args)
+    elseif type(o) == "table" then
+      for _, key in ipairs({ "*", room.kind }) do
+        for k, v in pairs(o[key] or {}) do def[k] = v end
+      end
+    end
+  end
   def.players = def.players or args.max
-  local host = netplay.host(def, { id = room.id, code = args.code, kind = room.kind })
+  -- the room of serve --world is persistent unless its definition says otherwise
+  if args.world and def.persist == nil then def.persist = true end
+  local host = netplay.host(def, { id = room.id, code = args.code, kind = room.kind, world = args.world, seed = args.seed, new = args.new })
   local idle = 0
   host.on_empty = function() idle = 0 end
   -- the lobby forgets peers that left from here, and learns which seats are held or free
@@ -215,7 +287,17 @@ function M.room_main(room)
   netplay.fallback = function(ev)
     if ev.type == "room" and ev.data and ev.data.t == "join" then
       host:join(ev.data.conn, ev.data)
-      moon.net.lobby_send({ t = "count", count = host:count(), taken = host:taken(), started = host.started })
+      moon.net.lobby_send({ t = "count", count = host:count(), taken = host:taken(), started = host.started, max = host.max })
+    end
+  end
+  -- on the way out: a persistent world saves (at once); after an error it keeps its last good save
+  function moon.quit()
+    if not host.persist then return end
+    if moon._room.crashed then
+      host:write_crash_log(moon._room.crash_reason)
+      moon.net.lobby_send({ t = "crashed" })
+    else
+      host:save(true)
     end
   end
   local last_count, last_taken = -1, -1
@@ -224,11 +306,11 @@ function M.room_main(room)
     host:update(dt)
     if host:count() ~= last_count or host:taken() ~= last_taken then
       last_count, last_taken = host:count(), host:taken()
-      moon.net.lobby_send({ t = "count", count = last_count, taken = last_taken, started = host.started })
+      moon.net.lobby_send({ t = "count", count = last_count, taken = last_taken, started = host.started, max = host.max })
     end
     -- empty: nobody online and no seat held for a player who may come back (rollback matches hold
     -- seats for good: they end once everyone is gone)
-    if host:count() == 0 and (host:taken() == 0 or host.seat_grace == math.huge) then
+    if not host.persist and host:count() == 0 and (host:taken() == 0 or host.seat_grace == math.huge) then
       idle = idle + dt
       if idle > (def.linger or 30) then moon.sys.quit() end
     else

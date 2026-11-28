@@ -120,6 +120,16 @@ pub const RunOptions = struct {
     /// moon.update installs here instead of next to the executable (tests, portable layouts)
     install_dir: ?[]const u8 = null,
     port: u16 = 7777,
+    /// moon2d serve --world NAME: run one persistent world room (saved under worlds/NAME/)
+    world: ?[]const u8 = null,
+    /// --new-world: start the world afresh even when a save exists (the old one is kept as .bak)
+    new_world: bool = false,
+    /// --seed N: seed of a new world
+    world_seed: ?i64 = null,
+    /// tests: exit with code 137 (like a kill) right after the Nth world save, or in the middle of
+    /// the first one (after the temporary file is written, before it replaces the save)
+    test_kill_after_saves: u32 = 0,
+    test_kill_mid_save: bool = false,
     args: []const []const u8 = &.{},
 };
 pub var run_opts: RunOptions = .{};

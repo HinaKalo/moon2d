@@ -245,6 +245,7 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `is_dir` | `path: string` | `boolean` | Path is a directory. |
 | `list` | `dir?: string` | `{name: string, dir: boolean}[]` | Entries of a game directory (merged over all mounts, sorted). |
 | `write_save` | `name: string, data: string` | `boolean, string?` | Atomically write a save file (checksummed; the previous version is kept as .bak). |
+| `write_save_async` | `name: string, data: string, callback?: fun(ok: boolean, err?: string)` | `integer` | write_save on a background thread (no hitch for big saves); `callback(ok, err)` runs at the start of a later tick. Saves still queued at exit are written before the program ends. Returns the job id. |
 | `read_save` | `name: string` | `string?, boolean\|string` | Read a save: data and whether it came from the backup, or nil and an error. |
 | `save_exists` | `name: string` | `boolean` | Save file exists. |
 | `remove_save` | `name: string` | `` | Delete a save (and its backup). |

@@ -141,6 +141,12 @@ fn startLua(first: bool) !void {
     if (engine.run_opts.serve) {
         c.lua_pushinteger(l, engine.run_opts.port);
         c.lua_setfield(l, -2, "_serve");
+        // serve --world NAME [--new-world] [--seed N]
+        c.lua_createtable(l, 0, 3);
+        if (engine.run_opts.world) |w| bind.setStr(l, -1, "world", w);
+        if (engine.run_opts.new_world) bind.setBool(l, -1, "new_world", true);
+        if (engine.run_opts.world_seed) |s| bind.setInt(l, -1, "seed", s);
+        c.lua_setfield(l, -2, "_serve_opts");
     }
     if (saved_state) |s| {
         bind.pushStr(l, s);
@@ -396,6 +402,8 @@ pub fn run() u8 {
     if (engine.run_opts.serve or engine.run_opts.realtime) finerTimers();
     if (engine.run_opts.serve) {
         if (comptime !engine.is_web) signals.install();
+        @import("vfs.zig").Vfs.test_kill_after_saves = engine.run_opts.test_kill_after_saves;
+        @import("vfs.zig").Vfs.test_kill_mid_save = engine.run_opts.test_kill_mid_save;
         if (comptime !engine.is_web) {
             if (engine.run_opts.bots > 0 and state == .running) {
                 const t = std.Thread.spawn(.{}, runBots, .{}) catch null;
@@ -583,11 +591,14 @@ fn runRoom(room_id: u32, kind: []const u8, args: []const u8, stop: *std.atomic.V
     }
     if (crashed) {
         log.err("room {d} ({s}) stopped after an error", .{ room_id, kind });
-        // the room's quit handler sees moon._room.crashed (it may still save, or write a crash log)
+        // the room's quit handler sees moon._room.crashed and crash_reason (a persistent room keeps
+        // its last good save and writes a crash log instead)
         if (c.lua_getglobal(l, "moon") == c.TTABLE) {
             if (c.lua_getfield(l, -1, "_room") == c.TTABLE) {
                 c.lua_pushboolean(l, 1);
                 c.lua_setfield(l, -2, "crashed");
+                bind.pushStr(l, vm.last_error);
+                c.lua_setfield(l, -2, "crash_reason");
             }
             c.lua_pop(l, 1);
         }

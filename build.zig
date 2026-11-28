@@ -190,6 +190,28 @@ pub fn build(b: *std.Build) !void {
     const rollback_test = b.addRunArtifact(exe);
     rollback_test.addArgs(&.{ "serve", "tests/net_rollback", "--port", "7792", "--bots", "2", "--bot-frames", "2400", "--net-sim", "30,15,0" });
     test_step.dependOn(&rollback_test.step);
+    // persistent world (tests/net_persist): killed after a save, killed in the middle of one, and a
+    // room error; every restart must load the last complete save. The runs share a save folder and
+    // go one after another.
+    const persist_base = [_][]const u8{ "serve", "tests/net_persist", "--world", "t", "--port", "7795", "--save-dir", ".moon-test-save/persist" };
+    const persist_runs = [_]struct { extra: []const []const u8, code: u8 }{
+        .{ .extra = &.{ "--new-world", "--test-kill-after-saves", "3" }, .code = 137 },
+        .{ .extra = &.{ "--", "check=pending" }, .code = 0 },
+        .{ .extra = &.{"--test-kill-mid-save"}, .code = 137 },
+        .{ .extra = &.{ "--", "check=done" }, .code = 0 },
+        .{ .extra = &.{ "--", "crash" }, .code = 0 },
+    };
+    var persist_prev: ?*std.Build.Step = null;
+    for (persist_runs) |run| {
+        const r = b.addRunArtifact(exe);
+        r.addArgs(&persist_base);
+        r.addArgs(run.extra);
+        if (run.code != 0) r.expectExitCode(run.code); // (exit code 0 is the default check)
+        r.has_side_effects = true;
+        if (persist_prev) |prev| r.step.dependOn(prev);
+        persist_prev = &r.step;
+    }
+    test_step.dependOn(persist_prev.?);
     // examples/arena: its simulation tests, then two bots play a rollback match over real sockets
     const arena_tests = b.addRunArtifact(exe);
     arena_tests.addArgs(&.{ "test", "examples/arena" });
