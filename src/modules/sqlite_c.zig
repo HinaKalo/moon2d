@@ -18,8 +18,12 @@ pub const OPEN_READWRITE = 0x00000002;
 pub const OPEN_CREATE = 0x00000004;
 pub const OPEN_FULLMUTEX = 0x00010000;
 
+/// A bind destructor. align(1): SQLITE_TRANSIENT is the address -1, which is not a valid aligned
+/// function address on targets such as aarch64.
+pub const Destructor = ?*align(1) const fn (?*anyopaque) callconv(.c) void;
+
 /// SQLITE_TRANSIENT: SQLite copies the bound text/blob before the call returns.
-pub const TRANSIENT: ?*const fn (?*anyopaque) callconv(.c) void = @ptrFromInt(@as(usize, @bitCast(@as(isize, -1))));
+pub const TRANSIENT: Destructor = @ptrFromInt(@as(usize, @bitCast(@as(isize, -1))));
 
 pub extern fn sqlite3_open_v2(filename: [*:0]const u8, db: *?*sqlite3, flags: c_int, vfs: ?[*:0]const u8) c_int;
 pub extern fn sqlite3_close_v2(db: ?*sqlite3) c_int;
@@ -40,8 +44,8 @@ pub extern fn sqlite3_bind_parameter_name(s: *stmt, i: c_int) ?[*:0]const u8;
 pub extern fn sqlite3_bind_null(s: *stmt, i: c_int) c_int;
 pub extern fn sqlite3_bind_int64(s: *stmt, i: c_int, v: i64) c_int;
 pub extern fn sqlite3_bind_double(s: *stmt, i: c_int, v: f64) c_int;
-pub extern fn sqlite3_bind_text(s: *stmt, i: c_int, v: [*]const u8, n: c_int, destructor: ?*const fn (?*anyopaque) callconv(.c) void) c_int;
-pub extern fn sqlite3_bind_blob(s: *stmt, i: c_int, v: ?*const anyopaque, n: c_int, destructor: ?*const fn (?*anyopaque) callconv(.c) void) c_int;
+pub extern fn sqlite3_bind_text(s: *stmt, i: c_int, v: [*]const u8, n: c_int, destructor: Destructor) c_int;
+pub extern fn sqlite3_bind_blob(s: *stmt, i: c_int, v: ?*const anyopaque, n: c_int, destructor: Destructor) c_int;
 
 pub extern fn sqlite3_column_count(s: *stmt) c_int;
 pub extern fn sqlite3_column_name(s: *stmt, i: c_int) [*:0]const u8;

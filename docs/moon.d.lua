@@ -2091,8 +2091,8 @@ function moon.net.send(conn, value, opts) end
 ---@param conn integer
 function moon.net.close(conn) end
 
----Events delivered to this VM since the last poll (in arrival order).
----@return {type: 'open'|'message'|'close'|'room', conn: integer, data?: any, reason?: string, from?: integer}[]
+---Events delivered to this VM since the last poll (in arrival order). 'returned': a room ended with this connection in it and handed it back to the main VM.
+---@return {type: 'open'|'message'|'close'|'room'|'http'|'returned', conn: integer, data?: any, reason?: string, from?: integer}[]
 function moon.net.poll() end
 
 ---Network simulation (milliseconds; loss 0..1 of unreliable messages) for one connection's incoming events, or the default for new ones with nil.
@@ -2156,6 +2156,38 @@ function moon.net.respond(request, status, body, headers) end
 ---@param prefix string
 ---@param dir string
 function moon.net.static(prefix, dir) end
+
+---Send bytes that already are a moon.pack value (moon.pack.encode): encode once, send to many.
+---@param conn integer
+---@param bytes string
+---@param opts? {unreliable?: boolean}
+---@return boolean
+function moon.net.send_packed(conn, bytes, opts) end
+
+---Bytes queued for the connection and not written to its socket yet (a slow peer's backlog).
+---@param conn integer
+---@return integer
+function moon.net.pending(conn) end
+
+---How the connection travels: desktop WebSocket, browser WebSocket, or in-process loopback.
+---@param conn integer
+---@return 'ws'|'web'|'loopback'?
+function moon.net.transport(conn) end
+
+---Limits of one connection, or the defaults for new ones with nil: largest incoming message (bytes, server peers; default 1 MB), send backlog before a slow peer is dropped (default 8 MB), seconds idle before a ping (10) and seconds silent before the connection closes (30; 0 = never).
+---@param conn integer?
+---@param opts {max_message?: integer, max_queue?: integer, ping?: number, timeout?: number}
+function moon.net.configure(conn, opts) end
+
+---The VM that receives the connection's events (0 = main VM, else a room id).
+---@param conn integer
+---@return integer?
+function moon.net.owner(conn) end
+
+---Hand events this VM polled but did not handle to the connection's current owner, ahead of what arrived since (moon.netplay.pump does this when a connection moves mid-batch).
+---@param conn integer
+---@param events {type: 'open'|'message'|'close', data?: any, reason?: string}[]
+function moon.net.requeue(conn, events) end
 
 ---@class moon.db
 moon.db = {}

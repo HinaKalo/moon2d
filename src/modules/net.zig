@@ -12,6 +12,9 @@
 //! Every VM has an inbox; events wait there (with their simulated delivery time) until poll() at
 //! the start of a tick, so network input is consumed at a deterministic point of the simulation.
 //! WebSocket is reliable and ordered; `loss` applies only to sends marked unreliable.
+//! Sending never blocks the game: each socket has a writer thread and a bounded queue (a peer that
+//! falls more than `max_queue` bytes behind is dropped), pings go out when a connection is idle,
+//! and a connection that stays silent past `timeout` is closed.
 //! Servers (moon2d serve): listen(port) accepts WebSocket peers into the main VM's inbox;
 //! room_start(kind, args) runs server/rooms/<kind>.lua in a new VM on its own thread, and
 //! assign(conn, room) routes a peer's events there.
@@ -44,6 +47,12 @@ pub const lua_api = .{
     .http_serve = httpServe,
     .respond = respond,
     .static = staticMount,
+    .send_packed = sendPacked,
+    .pending = pendingBytes,
+    .transport = transport,
+    .configure = configure,
+    .owner = connOwner,
+    .requeue = requeue,
 };
 
 pub const lua_docs = .{
@@ -52,7 +61,7 @@ pub const lua_docs = .{
     .loopback = .{ "", "integer, integer", "Two connected ends inside this process (client, server): listen-server games and tests." },
     .send = .{ "conn: integer, value: any, opts?: {unreliable?: boolean}", "boolean", "Send a value (moon.pack encoded). Unreliable sends may be dropped by the network simulator." },
     .close = .{ "conn: integer", "", "Close a connection (a 'close' event reaches the other side)." },
-    .poll = .{ "", "{type: 'open'|'message'|'close'|'room', conn: integer, data?: any, reason?: string, from?: integer}[]", "Events delivered to this VM since the last poll (in arrival order)." },
+    .poll = .{ "", "{type: 'open'|'message'|'close'|'room'|'http'|'returned', conn: integer, data?: any, reason?: string, from?: integer}[]", "Events delivered to this VM since the last poll (in arrival order). 'returned': a room ended with this connection in it and handed it back to the main VM." },
     .sim = .{ "conn: integer?, opts: {latency?: number, jitter?: number, loss?: number}", "", "Network simulation (milliseconds; loss 0..1 of unreliable messages) for one connection's incoming events, or the default for new ones with nil." },
     .stats = .{ "conn: integer", "{bytes_in: integer, bytes_out: integer, msgs_in: integer, msgs_out: integer, open: boolean}?", "Traffic counters of a connection." },
     .assign = .{ "conn: integer, room: integer", "boolean", "Server: route a connection's future events to a room VM (0 = back to the main VM)." },
@@ -65,6 +74,12 @@ pub const lua_docs = .{
     .http_serve = .{ "on: boolean", "", "Server: hand plain HTTP requests on the listening port to this VM as 'http' events (moon.server does this for server/routes)." },
     .respond = .{ "request: integer, status: integer, body?: string, headers?: table<string, string>", "boolean", "Answer an 'http' event (its conn is the request id)." },
     .static = .{ "prefix: string, dir: string", "", "Server: serve files under a URL prefix from a directory on disk, natively (e.g. '/play/' -> the web build). index.html for directories." },
+    .send_packed = .{ "conn: integer, bytes: string, opts?: {unreliable?: boolean}", "boolean", "Send bytes that already are a moon.pack value (moon.pack.encode): encode once, send to many." },
+    .pending = .{ "conn: integer", "integer", "Bytes queued for the connection and not written to its socket yet (a slow peer's backlog)." },
+    .transport = .{ "conn: integer", "'ws'|'web'|'loopback'?", "How the connection travels: desktop WebSocket, browser WebSocket, or in-process loopback." },
+    .configure = .{ "conn: integer?, opts: {max_message?: integer, max_queue?: integer, ping?: number, timeout?: number}", "", "Limits of one connection, or the defaults for new ones with nil: largest incoming message (bytes, server peers; default 1 MB), send backlog before a slow peer is dropped (default 8 MB), seconds idle before a ping (10) and seconds silent before the connection closes (30; 0 = never)." },
+    .owner = .{ "conn: integer", "integer?", "The VM that receives the connection's events (0 = main VM, else a room id)." },
+    .requeue = .{ "conn: integer, events: {type: 'open'|'message'|'close', data?: any, reason?: string}[]", "", "Hand events this VM polled but did not handle to the connection's current owner, ahead of what arrived since (moon.netplay.pump does this when a connection moves mid-batch)." },
 };
 
 /// Threads exist on desktop and servers only (the web build is single-threaded).
@@ -78,7 +93,7 @@ fn spawnThread(config: std.Thread.SpawnConfig, comptime f: anytype, args: anytyp
 
 // ---------------------------------------------------------------- inboxes
 
-const Kind = enum { open, message, close, room, http };
+const Kind = enum { open, message, close, room, http, returned };
 
 const Event = struct {
     kind: Kind,
@@ -90,6 +105,8 @@ const Event = struct {
 const Inbox = struct {
     mutex: std.Io.Mutex = .init,
     events: std.ArrayList(Event) = .empty,
+    /// its room ended: events pushed to it are dropped
+    dead: bool = false,
 };
 
 var registry_mutex: std.Io.Mutex = .init;
@@ -105,6 +122,11 @@ fn nowNs() i96 {
     return std.Io.Timestamp.now(engine.io, .awake).nanoseconds;
 }
 
+fn nowI64() i64 {
+    return @intCast(nowNs());
+}
+
+/// The inbox of a VM, created on first use (rooms get theirs from room_start).
 fn inbox(id: u32) ?*Inbox {
     const io = engine.io;
     registry_mutex.lockUncancelable(io);
@@ -119,15 +141,57 @@ fn inbox(id: u32) ?*Inbox {
     return b;
 }
 
-fn push(to: u32, ev: Event) void {
-    const b = inbox(to) orelse {
+fn findInbox(id: u32) ?*Inbox {
+    const io = engine.io;
+    registry_mutex.lockUncancelable(io);
+    defer registry_mutex.unlock(io);
+    return inboxes.get(id);
+}
+
+/// Queue an event in a VM's inbox. Returns false (and frees the data) when that VM is gone.
+fn push(to: u32, ev: Event) bool {
+    const b = (if (to == 0) inbox(0) else findInbox(to)) orelse {
         engine.gpa.free(ev.data);
-        return;
+        return false;
     };
     const io = engine.io;
     b.mutex.lockUncancelable(io);
     defer b.mutex.unlock(io);
-    b.events.append(engine.gpa, ev) catch engine.gpa.free(ev.data);
+    if (b.dead) {
+        engine.gpa.free(ev.data);
+        return false;
+    }
+    b.events.append(engine.gpa, ev) catch {
+        engine.gpa.free(ev.data);
+        return false;
+    };
+    return true;
+}
+
+/// Events about one connection (not room messages or HTTP requests, whose `conn` means something else).
+fn aboutConn(ev: Event, conn: u32) bool {
+    return ev.conn == conn and ev.kind != .room and ev.kind != .http;
+}
+
+/// Move a connection's events still waiting in `from`'s inbox to the end of `to`'s, in order.
+/// Caller holds the connection's route lock, so nothing new is routed meanwhile.
+fn migrate(conn: u32, from: u32, to: u32) void {
+    const io = engine.io;
+    const src = findInbox(from) orelse return;
+    var moved: std.ArrayList(Event) = .empty;
+    defer moved.deinit(engine.gpa);
+    src.mutex.lockUncancelable(io);
+    var j: usize = 0;
+    for (src.events.items) |ev| {
+        if (aboutConn(ev, conn)) {
+            if (moved.append(engine.gpa, ev)) |_| continue else |_| {}
+        }
+        src.events.items[j] = ev;
+        j += 1;
+    }
+    src.events.shrinkRetainingCapacity(j);
+    src.mutex.unlock(io);
+    for (moved.items) |ev| _ = push(to, ev);
 }
 
 // ---------------------------------------------------------------- connections
@@ -136,29 +200,67 @@ const Sim = struct { latency_ms: f64 = 0, jitter_ms: f64 = 0, loss: f64 = 0 };
 
 const ConnKind = enum { loopback, ws_client, ws_peer, web };
 
+/// Limits and keepalive of a connection (moon.net.configure).
+const Limits = struct {
+    /// largest message a server's peer may send (bigger ones end the connection); clients accept
+    /// up to 64 MB from servers
+    max_message: usize = 1024 * 1024,
+    /// bytes waiting to be written before the connection is dropped as too slow
+    max_queue: usize = 8 * 1024 * 1024,
+    /// seconds without sending anything before a ping goes out (0 = never)
+    ping_s: f64 = 10,
+    /// seconds without hearing anything before the connection is closed (0 = never)
+    timeout_s: f64 = 30,
+};
+var default_limits: Limits = .{};
+
+const client_max_message: usize = 64 * 1024 * 1024;
+
+/// One frame waiting for the writer thread.
+const Out = struct { data: []u8, opcode: u8 };
+
 const Conn = struct {
     id: u32,
     kind: ConnKind,
     owner: std.atomic.Value(u32) = .init(0),
     peer: u32 = 0,
+    limits: Limits = .{},
+    /// Held while an event is routed (simulation state, owner, inbox order); assign takes it too,
+    /// so an event never lands in a VM that no longer owns the connection.
+    route_mutex: std.Io.Mutex = .init,
     sim: Sim = .{},
     last_at: i96 = 0,
+    prng: std.Random.DefaultPrng = .init(0x6d6f6f6e),
     open: std.atomic.Value(bool) = .init(true),
     /// no thread uses the connection any more (its I/O thread ended, or it never had one)
     done: std.atomic.Value(bool) = .init(true),
     /// this side knows it is closed (closed it, or polled its close event): safe to free once done
     finished: bool = false,
-    write_mutex: std.Io.Mutex = .init,
+    /// guards `stream`/`writer` being set and cleared against `cutOff` from other threads
+    stream_mutex: std.Io.Mutex = .init,
     stream: ?std.Io.net.Stream = null,
     write_buf: [16 * 1024]u8 = undefined,
     writer: ?std.Io.net.Stream.Writer = null,
-    ws: ?std.http.Server.WebSocket = null,
     thread: ?std.Thread = null,
+    // send queue, drained by the writer thread
+    q_mutex: std.Io.Mutex = .init,
+    q_cond: std.Io.Condition = .init,
+    queue: std.ArrayList(Out) = .empty,
+    queued: std.atomic.Value(usize) = .init(0),
+    /// a close frame is queued: nothing may follow it
+    closing: bool = false,
+    /// the I/O thread is ending: the writer writes what is queued and stops
+    stop_writer: bool = false,
+    writer_thread: ?std.Thread = null,
+    mask_prng: std.Random.DefaultPrng = .init(0x77726974),
+    /// when anything last arrived (ns, awake clock): the idle timeout
+    last_recv: std.atomic.Value(i64) = .init(0),
+    /// when a closed connection whose threads still run is cut off hard (0 = not closing)
+    close_at: std.atomic.Value(i64) = .init(0),
     bytes_in: std.atomic.Value(usize) = .init(0),
     bytes_out: std.atomic.Value(usize) = .init(0),
     msgs_in: std.atomic.Value(usize) = .init(0),
     msgs_out: std.atomic.Value(usize) = .init(0),
-    prng: std.Random.DefaultPrng = .init(0x6d6f6f6e),
 };
 
 fn newConn(kind: ConnKind, owner: u32) !*Conn {
@@ -166,12 +268,22 @@ fn newConn(kind: ConnKind, owner: u32) !*Conn {
     const cn = try engine.gpa.create(Conn);
     registry_mutex.lockUncancelable(io);
     defer registry_mutex.unlock(io);
-    cn.* = .{ .id = next_conn, .kind = kind, .sim = default_sim };
+    cn.* = .{ .id = next_conn, .kind = kind, .sim = default_sim, .limits = default_limits };
     cn.owner.store(owner, .release);
     cn.prng = .init(@as(u64, next_conn) *% 0x9e3779b97f4a7c15);
+    cn.mask_prng = .init(@as(u64, next_conn) *% 0xbf58476d1ce4e5b9 +% @as(u64, @truncate(@as(u96, @bitCast(nowNs())))));
     next_conn += 1;
-    try conns.put(engine.gpa, cn.id, cn);
+    conns.put(engine.gpa, cn.id, cn) catch |e| {
+        engine.gpa.destroy(cn);
+        return e;
+    };
     return cn;
+}
+
+fn destroyConn(cn: *Conn) void {
+    for (cn.queue.items) |o| engine.gpa.free(o.data);
+    cn.queue.deinit(engine.gpa);
+    engine.gpa.destroy(cn);
 }
 
 fn getConn(id: u32) ?*Conn {
@@ -183,6 +295,9 @@ fn getConn(id: u32) ?*Conn {
 
 /// Queue an event for the owner of `cn`, delayed by its network simulation.
 fn deliver(cn: *Conn, kind: Kind, data: []u8, unreliable: bool) void {
+    const io = engine.io;
+    cn.route_mutex.lockUncancelable(io);
+    defer cn.route_mutex.unlock(io);
     var at = nowNs();
     const s = cn.sim;
     if (unreliable and s.loss > 0 and cn.prng.random().float(f64) < s.loss) {
@@ -201,12 +316,214 @@ fn deliver(cn: *Conn, kind: Kind, data: []u8, unreliable: bool) void {
         _ = cn.msgs_in.fetchAdd(1, .monotonic);
         _ = cn.bytes_in.fetchAdd(data.len, .monotonic);
     }
-    push(cn.owner.load(.acquire), .{ .kind = kind, .conn = cn.id, .data = data, .at = at });
+    _ = push(cn.owner.load(.acquire), .{ .kind = kind, .conn = cn.id, .data = data, .at = at });
 }
 
 fn deliverClose(cn: *Conn, reason: []const u8) void {
     if (!cn.open.swap(false, .acq_rel)) return;
+    armClose(cn);
     deliver(cn, .close, engine.gpa.dupe(u8, reason) catch &.{}, false);
+}
+
+/// A closed connection gets a few seconds to say goodbye; then its socket is cut off (reap).
+fn armClose(cn: *Conn) void {
+    _ = cn.close_at.cmpxchgStrong(0, nowI64() + 3 * std.time.ns_per_s, .acq_rel, .acquire);
+}
+
+/// Unblock a connection's reads and writes at once (its threads then end).
+fn cutOff(cn: *Conn) void {
+    const io = engine.io;
+    cn.stream_mutex.lockUncancelable(io);
+    defer cn.stream_mutex.unlock(io);
+    if (cn.stream) |st| st.shutdown(io, .both) catch {};
+}
+
+/// Hand a frame to the writer thread. Data frames past `max_queue` drop the connection.
+fn enqueue(cn: *Conn, opcode: u8, data: []u8) bool {
+    const io = engine.io;
+    cn.q_mutex.lockUncancelable(io);
+    if (cn.closing or cn.stop_writer) {
+        cn.q_mutex.unlock(io);
+        engine.gpa.free(data);
+        return false;
+    }
+    const waiting = cn.queued.load(.monotonic);
+    const over = opcode < 0x8 and waiting + data.len > cn.limits.max_queue;
+    if (!over) {
+        cn.queue.append(engine.gpa, .{ .data = data, .opcode = opcode }) catch {
+            cn.q_mutex.unlock(io);
+            engine.gpa.free(data);
+            return false;
+        };
+        _ = cn.queued.fetchAdd(data.len, .monotonic);
+        if (opcode == 0x8) cn.closing = true;
+    }
+    cn.q_mutex.unlock(io);
+    if (over) {
+        engine.gpa.free(data);
+        log.warn("net: connection {d} fell {d} bytes behind: dropped", .{ cn.id, waiting });
+        deliverClose(cn, "send queue full");
+        cutOff(cn);
+        return false;
+    }
+    cn.q_cond.signal(io);
+    return true;
+}
+
+/// The writer thread of a WebSocket: writes queued frames in order, pings when idle.
+fn writerMain(cn: *Conn) void {
+    const io = engine.io;
+    const masked = cn.kind == .ws_client;
+    var batch: std.ArrayList(Out) = .empty;
+    defer batch.deinit(engine.gpa);
+    var last_send = nowNs();
+    var failed = false;
+    while (true) {
+        var ping = false;
+        cn.q_mutex.lockUncancelable(io);
+        while (cn.queue.items.len == 0 and !cn.stop_writer) {
+            const ping_ns: i96 = @intFromFloat(cn.limits.ping_s * std.time.ns_per_s);
+            if (ping_ns <= 0 or cn.closing or failed) {
+                cn.q_cond.waitUncancelable(io, &cn.q_mutex);
+                continue;
+            }
+            const left = last_send + ping_ns - nowNs();
+            if (left <= 0) {
+                ping = true;
+                break;
+            }
+            cn.q_cond.waitTimeout(io, &cn.q_mutex, .{ .duration = .{ .raw = .{ .nanoseconds = left }, .clock = .awake } }) catch {};
+        }
+        std.mem.swap(std.ArrayList(Out), &batch, &cn.queue);
+        const stop = cn.stop_writer;
+        cn.q_mutex.unlock(io);
+        if (batch.items.len == 0) {
+            if (stop) return;
+            if (ping and !failed) {
+                // idle: keep the connection (and the NAT mappings on the way) alive
+                writeFrame(cn, &.{}, 0x9, masked) catch {
+                    failed = true;
+                };
+                flushWriter(cn) catch {
+                    failed = true;
+                };
+            }
+            last_send = nowNs();
+            continue;
+        }
+        var sent_close = false;
+        for (batch.items) |o| {
+            if (!failed) {
+                writeFrame(cn, o.data, o.opcode, masked) catch {
+                    failed = true;
+                };
+                if (o.opcode == 0x8) sent_close = true;
+            }
+            _ = cn.queued.fetchSub(o.data.len, .monotonic);
+            engine.gpa.free(o.data);
+        }
+        batch.clearRetainingCapacity();
+        if (!failed) flushWriter(cn) catch {
+            failed = true;
+        };
+        if (failed) {
+            deliverClose(cn, "send failed");
+            cutOff(cn);
+        } else if (sent_close) {
+            // the other side answers our close frame and ends the connection
+            cn.stream_mutex.lockUncancelable(io);
+            if (cn.stream) |st| st.shutdown(io, .send) catch {};
+            cn.stream_mutex.unlock(io);
+        }
+        last_send = nowNs();
+    }
+}
+
+fn flushWriter(cn: *Conn) !void {
+    const w = &(cn.writer orelse return error.NotConnected).interface;
+    try w.flush();
+}
+
+/// The I/O thread is ending: let the writer finish what is queued, then wait for it.
+fn stopWriter(cn: *Conn) void {
+    const io = engine.io;
+    cn.q_mutex.lockUncancelable(io);
+    cn.stop_writer = true;
+    cn.q_mutex.unlock(io);
+    cn.q_cond.signal(io);
+    if (cn.writer_thread) |t| t.join();
+    cn.writer_thread = null;
+    cn.q_mutex.lockUncancelable(io);
+    for (cn.queue.items) |o| {
+        _ = cn.queued.fetchSub(o.data.len, .monotonic);
+        engine.gpa.free(o.data);
+    }
+    cn.queue.clearAndFree(engine.gpa);
+    cn.q_mutex.unlock(io);
+}
+
+fn startWriter(cn: *Conn) !void {
+    cn.writer_thread = try spawnThread(.{}, writerMain, .{cn});
+}
+
+fn closeReason(e: anyerror) []const u8 {
+    return switch (e) {
+        error.EndOfStream, error.ReadFailed, error.ConnectionResetByPeer => "closed",
+        error.MessageTooLarge => "message too large",
+        else => @errorName(e),
+    };
+}
+
+/// Read frames until the other side closes: messages (fragments joined, up to `max` bytes) go to
+/// the owner; pings are answered; a close frame is answered and ends the loop.
+fn readLoop(cn: *Conn, r: *std.Io.Reader, max: usize) !void {
+    var msg: std.ArrayList(u8) = .empty;
+    defer msg.deinit(engine.gpa);
+    while (true) {
+        const h0 = try r.takeByte();
+        const h1 = try r.takeByte();
+        const fin = h0 & 0x80 != 0;
+        const opcode = h0 & 0x0f;
+        var len: u64 = h1 & 0x7f;
+        if (len == 126) len = try r.takeInt(u16, .big) else if (len == 127) len = try r.takeInt(u64, .big);
+        var mask: ?[4]u8 = null;
+        if (h1 & 0x80 != 0) mask = (try r.takeArray(4)).*;
+        const control = opcode >= 0x8;
+        if (control and (len > 125 or !fin)) return error.BadFrame;
+        if (!control and msg.items.len + len > max) return error.MessageTooLarge;
+        const start = msg.items.len;
+        try msg.resize(engine.gpa, start + @as(usize, @intCast(len)));
+        try r.readSliceAll(msg.items[start..]);
+        cn.last_recv.store(nowI64(), .monotonic);
+        if (mask) |m| for (msg.items[start..], 0..) |*b, i| {
+            b.* ^= m[i % 4];
+        };
+        if (control) {
+            const payload = msg.items[start..];
+            switch (opcode) {
+                0x8 => {
+                    // answer with the same status code, then the connection ends
+                    _ = enqueue(cn, 0x8, engine.gpa.dupe(u8, payload[0..@min(2, payload.len)]) catch &.{});
+                    return;
+                },
+                0x9 => _ = enqueue(cn, 0xA, try engine.gpa.dupe(u8, payload)),
+                else => {},
+            }
+            msg.shrinkRetainingCapacity(start);
+            continue;
+        }
+        if (fin) {
+            deliverMessage(cn, msg.items);
+            msg.clearRetainingCapacity();
+            // one big message should not pin its buffer for the life of the connection
+            if (msg.capacity > 1024 * 1024) msg.clearAndFree(engine.gpa);
+        }
+    }
+}
+
+/// A complete message from the network: to the owner's inbox.
+fn deliverMessage(cn: *Conn, bytes: []const u8) void {
+    deliver(cn, .message, engine.gpa.dupe(u8, bytes) catch return, false);
 }
 
 // ---------------------------------------------------------------- WebSocket client (desktop)
@@ -234,6 +551,7 @@ fn parseUrl(url: []const u8) ?Url {
     return .{ .host = host, .port = port, .path = path, .tls = tls };
 }
 
+/// One frame into the connection's buffered writer (the writer thread flushes).
 fn writeFrame(cn: *Conn, data: []const u8, opcode: u8, masked: bool) !void {
     const w = &(cn.writer orelse return error.NotConnected).interface;
     var hdr: [14]u8 = undefined;
@@ -254,7 +572,7 @@ fn writeFrame(cn: *Conn, data: []const u8, opcode: u8, masked: bool) !void {
     try w.writeAll(hdr[0..n]);
     if (masked) {
         var key: [4]u8 = undefined;
-        cn.prng.random().bytes(&key);
+        cn.mask_prng.random().bytes(&key);
         try w.writeAll(&key);
         var chunk: [4096]u8 = undefined;
         var off: usize = 0;
@@ -265,25 +583,20 @@ fn writeFrame(cn: *Conn, data: []const u8, opcode: u8, masked: bool) !void {
             off += len;
         }
     } else try w.writeAll(data);
-    try w.flush();
 }
 
 fn clientThread(cn: *Conn, url_owned: []u8) void {
     defer engine.gpa.free(url_owned);
-    defer {
-        const io = engine.io;
-        cn.write_mutex.lockUncancelable(io);
-        cn.writer = null;
-        if (cn.stream) |st| st.close(io);
-        cn.stream = null;
-        cn.write_mutex.unlock(io);
-        cn.done.store(true, .release);
-    }
-    clientRun(cn, url_owned) catch |e| {
-        deliverClose(cn, @errorName(e));
-        return;
-    };
-    deliverClose(cn, "closed");
+    const reason = if (clientRun(cn, url_owned)) "closed" else |e| closeReason(e);
+    deliverClose(cn, reason);
+    stopWriter(cn);
+    const io = engine.io;
+    cn.stream_mutex.lockUncancelable(io);
+    cn.writer = null;
+    if (cn.stream) |st| st.close(io);
+    cn.stream = null;
+    cn.stream_mutex.unlock(io);
+    cn.done.store(true, .release);
 }
 
 fn clientRun(cn: *Conn, url: []const u8) !void {
@@ -291,21 +604,25 @@ fn clientRun(cn: *Conn, url: []const u8) !void {
     const u = parseUrl(url) orelse return error.BadUrl;
     if (u.tls) return error.TlsNotSupportedUseWsOrAProxy;
     const addr = std.Io.net.IpAddress.resolve(io, u.host, u.port) catch try std.Io.net.IpAddress.parse(u.host, u.port);
-    var stream = try addr.connect(io, .{ .mode = .stream });
-    cn.stream = stream;
-    cn.writer = stream.writer(io, &cn.write_buf);
+    const stream = try addr.connect(io, .{ .mode = .stream });
+    {
+        cn.stream_mutex.lockUncancelable(io);
+        defer cn.stream_mutex.unlock(io);
+        cn.stream = stream;
+        cn.writer = stream.writer(io, &cn.write_buf);
+    }
+    // closed while connecting
+    if (!cn.open.load(.acquire)) return;
     var read_buf: [256 * 1024]u8 = undefined;
     var sr = stream.reader(io, &read_buf);
     const r = &sr.interface;
 
-    // handshake
+    // handshake (before the writer thread exists, so this thread may write)
     var key_raw: [16]u8 = undefined;
-    cn.prng.random().bytes(&key_raw);
+    cn.mask_prng.random().bytes(&key_raw);
     var key: [24]u8 = undefined;
     _ = std.base64.standard.Encoder.encode(&key, &key_raw);
     {
-        cn.write_mutex.lockUncancelable(io);
-        defer cn.write_mutex.unlock(io);
         const w = &cn.writer.?.interface;
         try w.print("GET {s} HTTP/1.1\r\nHost: {s}:{d}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: moon2d\r\n\r\n", .{ u.path, u.host, u.port, key });
         try w.flush();
@@ -327,49 +644,11 @@ fn clientRun(cn: *Conn, url: []const u8) !void {
     }
     if (!std.mem.startsWith(u8, head.items, "HTTP/1.1 101")) return error.HandshakeRefused;
     if (std.mem.indexOf(u8, head.items, &expect) == null) return error.BadHandshake;
+    cn.last_recv.store(nowI64(), .monotonic);
+    try startWriter(cn);
     deliver(cn, .open, &.{}, false);
-
-    // frames from the server (unmasked); fragmented messages are joined
-    var msg: std.ArrayList(u8) = .empty;
-    defer msg.deinit(engine.gpa);
-    while (cn.open.load(.acquire)) {
-        const h0 = try r.takeByte();
-        const h1 = try r.takeByte();
-        const fin = h0 & 0x80 != 0;
-        const opcode = h0 & 0x0f;
-        var len: u64 = h1 & 0x7f;
-        if (len == 126) len = try r.takeInt(u16, .big) else if (len == 127) len = try r.takeInt(u64, .big);
-        var mask: ?[4]u8 = null;
-        if (h1 & 0x80 != 0) mask = (try r.takeArray(4)).*;
-        if (len > 64 * 1024 * 1024) return error.MessageTooLarge;
-        const start = msg.items.len;
-        try msg.resize(engine.gpa, start + @as(usize, @intCast(len)));
-        try r.readSliceAll(msg.items[start..]);
-        if (mask) |m| for (msg.items[start..], 0..) |*b, i| {
-            b.* ^= m[i % 4];
-        };
-        switch (opcode) {
-            0x8 => return,
-            0x9 => { // ping -> pong
-                const payload = try engine.gpa.dupe(u8, msg.items[start..]);
-                defer engine.gpa.free(payload);
-                msg.shrinkRetainingCapacity(start);
-                cn.write_mutex.lockUncancelable(io);
-                defer cn.write_mutex.unlock(io);
-                try writeFrame(cn, payload, 0xA, true);
-                continue;
-            },
-            0xA => {
-                msg.shrinkRetainingCapacity(start);
-                continue;
-            },
-            else => {},
-        }
-        if (fin) {
-            deliver(cn, .message, try engine.gpa.dupe(u8, msg.items), false);
-            msg.clearRetainingCapacity();
-        }
-    }
+    // frames from the server (unmasked)
+    try readLoop(cn, r, @max(cn.limits.max_message, client_max_message));
 }
 
 // ---------------------------------------------------------------- WebSocket server
@@ -423,44 +702,42 @@ fn peerThread(stream: std.Io.net.Stream) void {
     const key = req.upgradeRequested().websocket.?;
     var ws = req.respondWebSocket(.{ .key = key }) catch return;
     ws.flush() catch return;
+    // from here on frames are read and written here (any bytes already buffered stay in `sr`)
     const cn = newConn(.ws_peer, 0) catch return;
     cn.done.store(false, .release);
-    cn.ws = ws;
-    cn.stream = stream;
-    defer {
-        cn.write_mutex.lockUncancelable(io);
-        cn.ws = null;
-        cn.write_mutex.unlock(io);
+    {
+        cn.stream_mutex.lockUncancelable(io);
+        defer cn.stream_mutex.unlock(io);
+        cn.stream = stream;
+        cn.writer = stream.writer(io, &cn.write_buf);
+    }
+    cn.last_recv.store(nowI64(), .monotonic);
+    startWriter(cn) catch {
+        // never announced: nobody will poll it, so the lobby's reap frees it
+        cn.open.store(false, .release);
+        cn.finished = true;
+        cn.stream_mutex.lockUncancelable(io);
+        cn.writer = null;
+        cn.stream = null;
+        cn.stream_mutex.unlock(io);
         cn.done.store(true, .release);
-    }
+        return;
+    };
     deliver(cn, .open, &.{}, false);
-    var reader = ws;
-    while (cn.open.load(.acquire)) {
-        const m = reader.readSmallMessage() catch |e| {
-            deliverClose(cn, if (e == error.ConnectionClose) "closed" else @errorName(e));
-            return;
-        };
-        switch (m.opcode) {
-            .ping => {
-                cn.write_mutex.lockUncancelable(io);
-                if (cn.ws) |*w| w.writeMessage(m.data, .pong) catch {};
-                cn.write_mutex.unlock(io);
-            },
-            .binary, .text => {
-                if (m.data.len > max_message) {
-                    deliverClose(cn, "message too large");
-                    return;
-                }
-                deliver(cn, .message, engine.gpa.dupe(u8, m.data) catch continue, false);
-            },
-            else => {},
-        }
-    }
-    deliverClose(cn, "closed");
+    const reason = if (readLoop(cn, &sr.interface, cn.limits.max_message)) "closed" else |e| closeReason(e);
+    deliverClose(cn, reason);
+    stopWriter(cn);
+    cn.stream_mutex.lockUncancelable(io);
+    cn.writer = null;
+    cn.stream = null;
+    cn.stream_mutex.unlock(io);
+    cn.done.store(true, .release);
 }
 
-/// Largest message a peer may send (bigger ones end the connection: server stability).
-pub var max_message: usize = 1024 * 1024;
+/// Largest message a peer may send by default (moon.net.configure changes it).
+pub fn setMaxMessage(n: usize) void {
+    default_limits.max_message = n;
+}
 
 // ---------------------------------------------------------------- HTTP on the game port
 
@@ -548,7 +825,7 @@ fn handleHttp(req: *std.http.Server.Request, remote: []const u8) bool {
         a.free(pd.headers);
         a.destroy(pd);
     }
-    push(0, .{ .kind = .http, .conn = id, .data = blob.toOwnedSlice(a) catch return false });
+    _ = push(0, .{ .kind = .http, .conn = id, .data = blob.toOwnedSlice(a) catch return false });
     const deadline = nowNs() + 30 * std.time.ns_per_s;
     while (!pd.done.load(.acquire)) {
         if (nowNs() > deadline) {
@@ -773,26 +1050,28 @@ fn send(l: *c.State, id: i64, value: bind.Any, opts: ?bind.Table) !bool {
     if (!cn.open.load(.acquire)) return false;
     const unreliable = if (opts) |o| bind.fieldBool(l, o.idx, "unreliable", false) else false;
     const bytes = try pack.encodeToBuffer(l, value.idx, true);
+    return sendBytes(cn, bytes, unreliable);
+}
+
+/// Bytes that are already a moon.pack value (moon.pack.encode, moon.replica): encode once, send
+/// to many.
+fn sendPacked(l: *c.State, id: i64, bytes: []const u8, opts: ?bind.Table) !bool {
+    const cn = getConn(@intCast(id)) orelse return false;
+    if (!cn.open.load(.acquire)) return false;
+    const unreliable = if (opts) |o| bind.fieldBool(l, o.idx, "unreliable", false) else false;
+    return sendBytes(cn, bytes, unreliable);
+}
+
+fn sendBytes(cn: *Conn, bytes: []const u8, unreliable: bool) !bool {
     _ = cn.msgs_out.fetchAdd(1, .monotonic);
     _ = cn.bytes_out.fetchAdd(bytes.len, .monotonic);
-    const io = engine.io;
     switch (cn.kind) {
         .loopback => {
             const peer = getConn(cn.peer) orelse return false;
             if (!peer.open.load(.acquire)) return false;
             deliver(peer, .message, try engine.gpa.dupe(u8, bytes), unreliable);
         },
-        .ws_client => {
-            cn.write_mutex.lockUncancelable(io);
-            defer cn.write_mutex.unlock(io);
-            writeFrame(cn, bytes, 0x2, true) catch return false;
-        },
-        .ws_peer => {
-            cn.write_mutex.lockUncancelable(io);
-            defer cn.write_mutex.unlock(io);
-            const w = &(cn.ws orelse return false);
-            w.writeMessage(bytes, .binary) catch return false;
-        },
+        .ws_client, .ws_peer => return enqueue(cn, 0x2, try engine.gpa.dupe(u8, bytes)),
         .web => if (engine.is_web) moon_net_send(cn.id, bytes.ptr, @intCast(bytes.len)),
     }
     return true;
@@ -802,24 +1081,17 @@ fn close(id: i64) void {
     const cn = getConn(@intCast(id)) orelse return;
     cn.finished = true;
     if (!cn.open.load(.acquire)) return;
-    const io = engine.io;
     switch (cn.kind) {
         .loopback => {
             cn.open.store(false, .release);
             if (getConn(cn.peer)) |peer| deliverClose(peer, "closed");
         },
-        .ws_client => {
-            cn.write_mutex.lockUncancelable(io);
-            writeFrame(cn, &.{}, 0x8, true) catch {};
-            cn.write_mutex.unlock(io);
+        .ws_client, .ws_peer => {
+            // what is queued still goes out, then the close frame; the socket is cut off if the
+            // other side does not answer in time (reap)
             cn.open.store(false, .release);
-            if (cn.stream) |s| s.shutdown(io, .both) catch {};
-        },
-        .ws_peer => {
-            cn.write_mutex.lockUncancelable(io);
-            if (cn.ws) |*w| w.writeMessage(&.{}, .connection_close) catch {};
-            cn.write_mutex.unlock(io);
-            cn.open.store(false, .release);
+            armClose(cn);
+            _ = enqueue(cn, 0x8, engine.gpa.dupe(u8, &[_]u8{ 0x03, 0xe8 }) catch &.{});
         },
         .web => {
             cn.open.store(false, .release);
@@ -867,6 +1139,8 @@ fn poll(l: *c.State) !bind.Pushed {
         } else if (ev.kind == .close) {
             bind.setStr(l, -1, "reason", ev.data);
             if (getConn(ev.conn)) |cn| cn.finished = true;
+        } else if (ev.kind == .returned) {
+            // a room ended with this connection in it: it is this VM's again
         } else if (ev.kind == .http) {
             pushRequest(l, ev.data);
             c.lua_setfield(l, -2, "data");
@@ -915,24 +1189,63 @@ fn cut(rest: *[]const u8, sep: u8) []const u8 {
     return head;
 }
 
-/// Free this VM's connections that are closed on both ends of the program (the owner knows, and
-/// no I/O thread holds them). Only the owner sends on a connection, so nobody else can be using it.
+/// Housekeeping of this VM's connections, at every poll: free the ones closed on both ends of the
+/// program (the owner knows, and no I/O thread holds them; only the owner sends on a connection, so
+/// nobody else can be using it), close the ones silent past their timeout, and cut off closed ones
+/// whose other side never answered.
 fn reap() void {
     const io = engine.io;
-    registry_mutex.lockUncancelable(io);
-    defer registry_mutex.unlock(io);
-    var dead: [32]u32 = undefined;
-    var nd: usize = 0;
-    var it = conns.iterator();
-    while (it.next()) |kv| {
-        const cn = kv.value_ptr.*;
-        if (nd < dead.len and cn.finished and cn.done.load(.acquire) and !cn.open.load(.acquire) and cn.owner.load(.acquire) == my_inbox) {
-            dead[nd] = cn.id;
-            nd += 1;
+    const t = nowI64();
+    var to_cut: [32]*Conn = undefined;
+    var nc: usize = 0;
+    var idle: [32]*Conn = undefined;
+    var ni: usize = 0;
+    {
+        registry_mutex.lockUncancelable(io);
+        defer registry_mutex.unlock(io);
+        var dead: [32]u32 = undefined;
+        var nd: usize = 0;
+        var it = conns.iterator();
+        while (it.next()) |kv| {
+            const cn = kv.value_ptr.*;
+            if (cn.owner.load(.acquire) != my_inbox) continue;
+            const done = cn.done.load(.acquire);
+            const open = cn.open.load(.acquire);
+            if (cn.finished and done and !open) {
+                if (nd < dead.len) {
+                    dead[nd] = cn.id;
+                    nd += 1;
+                }
+                continue;
+            }
+            if (done) continue;
+            const ca = cn.close_at.load(.acquire);
+            if (ca != 0 and t > ca) {
+                if (nc < to_cut.len) {
+                    to_cut[nc] = cn;
+                    nc += 1;
+                }
+                continue;
+            }
+            const timeout: i64 = @intFromFloat(cn.limits.timeout_s * std.time.ns_per_s);
+            const last = cn.last_recv.load(.monotonic);
+            if (open and timeout > 0 and last != 0 and (cn.kind == .ws_client or cn.kind == .ws_peer) and t - last > timeout) {
+                if (ni < idle.len) {
+                    idle[ni] = cn;
+                    ni += 1;
+                }
+            }
+        }
+        for (dead[0..nd]) |id| {
+            if (conns.fetchRemove(id)) |kv| destroyConn(kv.value);
         }
     }
-    for (dead[0..nd]) |id| {
-        if (conns.fetchRemove(id)) |kv| engine.gpa.destroy(kv.value);
+    // connections are freed only by their owner (this thread), so these pointers stay valid
+    for (to_cut[0..nc]) |cn| cutOff(cn);
+    for (idle[0..ni]) |cn| {
+        log.info("net: connection {d} timed out", .{cn.id});
+        deliverClose(cn, "timeout");
+        cutOff(cn);
     }
 }
 
@@ -956,8 +1269,9 @@ pub fn shutdown() void {
         var it = rooms.iterator();
         while (it.next()) |kv| kv.value_ptr.*.stop.store(true, .release);
         registry_mutex.unlock(io);
+        // rooms save their worlds when they stop: give them time
         var w: u32 = 0;
-        while (w < 200) : (w += 1) {
+        while (w < room_stop_wait_ms / 10) : (w += 1) {
             var busy = false;
             registry_mutex.lockUncancelable(io);
             var rit = rooms.iterator();
@@ -971,16 +1285,17 @@ pub fn shutdown() void {
     }
     {
         registry_mutex.lockUncancelable(io);
+        var live: std.ArrayList(*Conn) = .empty;
+        defer live.deinit(engine.gpa);
         var it = conns.iterator();
         while (it.next()) |kv| {
             const cn = kv.value_ptr.*;
             if (cn.done.load(.acquire)) continue;
             cn.open.store(false, .release);
-            cn.write_mutex.lockUncancelable(io);
-            if (cn.stream) |st| st.shutdown(io, .both) catch {};
-            cn.write_mutex.unlock(io);
+            live.append(engine.gpa, cn) catch {};
         }
         registry_mutex.unlock(io);
+        for (live.items) |cn| cutOff(cn);
     }
     var waited: u32 = 0;
     while (waited < 50) : (waited += 1) {
@@ -1000,7 +1315,7 @@ pub fn shutdown() void {
     var keep: std.AutoHashMapUnmanaged(u32, *Conn) = .empty;
     while (it.next()) |kv| {
         if (kv.value_ptr.*.done.load(.acquire)) {
-            engine.gpa.destroy(kv.value_ptr.*);
+            destroyConn(kv.value_ptr.*);
         } else keep.put(engine.gpa, kv.key_ptr.*, kv.value_ptr.*) catch {};
     }
     conns.deinit(engine.gpa);
@@ -1024,6 +1339,7 @@ pub fn shutdown() void {
     rooms.deinit(engine.gpa);
     rooms = .empty;
     default_sim = .{};
+    default_limits = .{};
     for (statics.items) |m| {
         engine.gpa.free(m.prefix);
         engine.gpa.free(m.dir);
@@ -1062,8 +1378,120 @@ fn stats(l: *c.State, id: i64) bind.Pushed {
 
 fn assign(id: i64, room: i64) bool {
     const cn = getConn(@intCast(id)) orelse return false;
-    cn.owner.store(@intCast(room), .release);
+    const to: u32 = @intCast(room);
+    if (to != 0 and findInbox(to) == null) return false;
+    const io = engine.io;
+    cn.route_mutex.lockUncancelable(io);
+    defer cn.route_mutex.unlock(io);
+    const from = cn.owner.swap(to, .acq_rel);
+    // events that arrived before the move follow the connection
+    if (from != to) migrate(cn.id, from, to);
     return true;
+}
+
+/// The VM that receives a connection's events (0 = main VM), or nil.
+fn connOwner(l: *c.State, id: i64) bind.Pushed {
+    const cn = getConn(@intCast(id)) orelse {
+        c.lua_pushnil(l);
+        return .{ .n = 1 };
+    };
+    c.lua_pushinteger(l, cn.owner.load(.acquire));
+    return .{ .n = 1 };
+}
+
+/// Events this VM polled but did not handle before the connection moved (moon.netplay.pump):
+/// they go to its new owner, ahead of anything that arrived for it since.
+fn requeue(l: *c.State, id: i64, list: bind.Table) !void {
+    const cn = getConn(@intCast(id)) orelse return;
+    const a = engine.gpa;
+    var evs: std.ArrayList(Event) = .empty;
+    defer evs.deinit(a);
+    errdefer for (evs.items) |ev| a.free(ev.data);
+    const n = c.lua_rawlen(l, list.idx);
+    var i: c.Integer = 1;
+    while (i <= @as(c.Integer, @intCast(n))) : (i += 1) {
+        _ = c.lua_rawgeti(l, list.idx, i);
+        defer c.lua_pop(l, 1);
+        const t = c.lua_gettop(l);
+        if (c.lua_type(l, t) != c.TTABLE) continue;
+        _ = c.lua_getfield(l, t, "type");
+        const ty = bind.toStr(l, -1) orelse "";
+        const kind: Kind = if (std.mem.eql(u8, ty, "message")) .message else if (std.mem.eql(u8, ty, "close")) .close else if (std.mem.eql(u8, ty, "open")) .open else {
+            c.lua_pop(l, 1);
+            continue;
+        };
+        c.lua_pop(l, 1);
+        var data: []u8 = &.{};
+        if (kind == .message) {
+            _ = c.lua_getfield(l, t, "data");
+            defer c.lua_pop(l, 1);
+            data = try a.dupe(u8, try pack.encodeToBuffer(l, c.lua_gettop(l), true));
+        } else if (kind == .close) {
+            _ = c.lua_getfield(l, t, "reason");
+            defer c.lua_pop(l, 1);
+            data = try a.dupe(u8, bind.toStr(l, -1) orelse "closed");
+        }
+        try evs.append(a, .{ .kind = kind, .conn = cn.id, .data = data, .at = 0 });
+    }
+    if (evs.items.len == 0) return;
+    const io = engine.io;
+    cn.route_mutex.lockUncancelable(io);
+    defer cn.route_mutex.unlock(io);
+    const to = cn.owner.load(.acquire);
+    const b = (if (to == 0) inbox(0) else findInbox(to)) orelse return error.NoSuchRoom;
+    b.mutex.lockUncancelable(io);
+    defer b.mutex.unlock(io);
+    if (b.dead) return error.NoSuchRoom;
+    var k: usize = 0;
+    while (k < b.events.items.len and !aboutConn(b.events.items[k], cn.id)) k += 1;
+    try b.events.insertSlice(a, k, evs.items);
+    evs.clearRetainingCapacity();
+}
+
+/// Bytes queued for a connection and not written to its socket yet.
+fn pendingBytes(id: i64) i64 {
+    const cn = getConn(@intCast(id)) orelse return 0;
+    return @intCast(cn.queued.load(.monotonic));
+}
+
+/// How a connection travels: "ws" (desktop WebSocket), "web" (browser WebSocket), "loopback".
+fn transport(l: *c.State, id: i64) bind.Pushed {
+    const cn = getConn(@intCast(id)) orelse {
+        c.lua_pushnil(l);
+        return .{ .n = 1 };
+    };
+    bind.pushStr(l, switch (cn.kind) {
+        .loopback => "loopback",
+        .ws_client, .ws_peer => "ws",
+        .web => "web",
+    });
+    return .{ .n = 1 };
+}
+
+fn readLimits(l: *c.State, t: c_int, base: Limits) Limits {
+    const mm = bind.fieldNum(l, t, "max_message", @floatFromInt(base.max_message));
+    const mq = bind.fieldNum(l, t, "max_queue", @floatFromInt(base.max_queue));
+    return .{
+        .max_message = @intFromFloat(std.math.clamp(mm, 1024, 1024 * 1024 * 1024)),
+        .max_queue = @intFromFloat(std.math.clamp(mq, 64 * 1024, 4 * 1024 * 1024 * 1024)),
+        .ping_s = @max(0, bind.fieldNum(l, t, "ping", base.ping_s)),
+        .timeout_s = @max(0, bind.fieldNum(l, t, "timeout", base.timeout_s)),
+    };
+}
+
+/// Limits and keepalive of one connection, or the defaults for new ones with nil.
+fn configure(l: *c.State, id: bind.Index, opts: bind.Table) void {
+    if (c.lua_isnoneornil(l, id.idx)) {
+        default_limits = readLimits(l, opts.idx, default_limits);
+        return;
+    }
+    const cn = getConn(@intCast(c.lua_tointegerx(l, id.idx, null))) orelse return;
+    const io = engine.io;
+    cn.q_mutex.lockUncancelable(io);
+    cn.limits = readLimits(l, opts.idx, cn.limits);
+    cn.q_mutex.unlock(io);
+    // the writer re-reads its ping interval
+    cn.q_cond.signal(io);
 }
 
 fn now() f64 {
@@ -1084,13 +1512,66 @@ const Room = struct {
 var rooms: std.AutoHashMapUnmanaged(u32, *Room) = .empty;
 var next_room: u32 = 1;
 
+/// How long shutdown waits for rooms to stop (they save their worlds on the way out).
+pub var room_stop_wait_ms: u32 = 15000;
+
 /// Set by app.zig: runs a room VM until it stops (implemented there, it owns the main loop).
 pub var room_runner: ?*const fn (room_id: u32, kind: []const u8, args: []const u8, stop: *std.atomic.Value(bool)) void = null;
 
 fn roomThread(r: *Room) void {
     if (room_runner) |run| run(r.id, r.kind, r.args, &r.stop);
-    push(0, .{ .kind = .room, .conn = r.id, .data = engine.gpa.dupe(u8, &[_]u8{ 0x81, 0xa1, 't', 0xa6, 'c', 'l', 'o', 's', 'e', 'd' }) catch &.{} });
+    returnConns(r.id);
+    _ = push(0, .{ .kind = .room, .conn = r.id, .data = engine.gpa.dupe(u8, &[_]u8{ 0x81, 0xa1, 't', 0xa6, 'c', 'l', 'o', 's', 'e', 'd' }) catch &.{} });
     r.done.store(true, .release);
+}
+
+/// A room ended (normally or after an error): its connections go back to the main VM, the open ones
+/// with a 'returned' event, and its inbox stops taking events.
+fn returnConns(room: u32) void {
+    const io = engine.io;
+    var mine: std.ArrayList(*Conn) = .empty;
+    defer mine.deinit(engine.gpa);
+    {
+        registry_mutex.lockUncancelable(io);
+        defer registry_mutex.unlock(io);
+        var it = conns.iterator();
+        while (it.next()) |kv| {
+            if (kv.value_ptr.*.owner.load(.acquire) == room) mine.append(engine.gpa, kv.value_ptr.*) catch {};
+        }
+    }
+    const b = findInbox(room);
+    for (mine.items) |cn| {
+        cn.route_mutex.lockUncancelable(io);
+        defer cn.route_mutex.unlock(io);
+        cn.owner.store(0, .release);
+        // only a close the room never saw matters to the main VM (so it can free the connection)
+        var saw_close = false;
+        if (b) |box| {
+            box.mutex.lockUncancelable(io);
+            var j: usize = 0;
+            for (box.events.items) |ev| {
+                if (aboutConn(ev, cn.id)) {
+                    if (ev.kind == .close and !saw_close) {
+                        saw_close = true;
+                        _ = push(0, ev);
+                    } else engine.gpa.free(ev.data);
+                    continue;
+                }
+                box.events.items[j] = ev;
+                j += 1;
+            }
+            box.events.shrinkRetainingCapacity(j);
+            box.mutex.unlock(io);
+        }
+        if (!saw_close and cn.open.load(.acquire)) _ = push(0, .{ .kind = .returned, .conn = cn.id });
+    }
+    if (b) |box| {
+        box.mutex.lockUncancelable(io);
+        defer box.mutex.unlock(io);
+        box.dead = true;
+        for (box.events.items) |ev| engine.gpa.free(ev.data);
+        box.events.clearAndFree(engine.gpa);
+    }
 }
 
 fn roomStart(l: *c.State, kind: []const u8, args: bind.Index) !i64 {
@@ -1111,14 +1592,12 @@ fn roomStart(l: *c.State, kind: []const u8, args: bind.Index) !i64 {
 
 fn roomSend(l: *c.State, room: i64, value: bind.Any) !bool {
     const bytes = try pack.encodeToBuffer(l, value.idx, true);
-    push(@intCast(room), .{ .kind = .room, .conn = my_inbox, .data = try engine.gpa.dupe(u8, bytes) });
-    return true;
+    return push(@intCast(room), .{ .kind = .room, .conn = my_inbox, .data = try engine.gpa.dupe(u8, bytes) });
 }
 
 fn lobbySend(l: *c.State, value: bind.Any) !bool {
     const bytes = try pack.encodeToBuffer(l, value.idx, true);
-    push(0, .{ .kind = .room, .conn = my_inbox, .data = try engine.gpa.dupe(u8, bytes) });
-    return true;
+    return push(0, .{ .kind = .room, .conn = my_inbox, .data = try engine.gpa.dupe(u8, bytes) });
 }
 
 fn roomStop(room: i64) void {

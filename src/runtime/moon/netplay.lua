@@ -31,19 +31,40 @@ local M = { PROTOCOL = 1, handlers = {}, sessions = {}, hosts = {} }
 function M.route(conn, handler) M.handlers[conn] = handler end
 function M.unroute(conn) M.handlers[conn] = nil end
 
+---Move a connection's events to another VM (moon.net.assign). Events of this pump's batch that
+---come after the move follow it (moon.net.requeue), so nothing a client sent is lost on the way.
+function M.assign(conn, room)
+  M._moved = M._moved or {}
+  M._moved[conn] = M._moved[conn] or {}
+  return moon.net.assign(conn, room)
+end
+
 ---Poll moon.net once and hand every event to its connection's handler. Call once per tick
 ---(moon.app does when a session or host exists). Returns events nobody handled.
 function M.pump()
   local rest = {}
+  M._moved = nil
   for _, ev in ipairs(moon.net.poll()) do
-    local h = ev.conn and ev.type ~= "http" and M.handlers[ev.conn]
-    if h then
-      h:on_event(ev)
-    elseif M.fallback then
-      M.fallback(ev)
+    local conn = ev.type ~= "http" and ev.type ~= "room" and ev.conn or nil
+    local later = conn and M._moved and M._moved[conn]
+    if later then
+      later[#later + 1] = ev
     else
-      rest[#rest + 1] = ev
+      local h = conn and M.handlers[conn]
+      if h then
+        h:on_event(ev)
+      elseif M.fallback then
+        M.fallback(ev)
+      else
+        rest[#rest + 1] = ev
+      end
     end
+  end
+  if M._moved then
+    for conn, list in pairs(M._moved) do
+      if #list > 0 then moon.net.requeue(conn, list) end
+    end
+    M._moved = nil
   end
   return rest
 end
@@ -264,6 +285,11 @@ function Session:handle(m)
     self:emit("message", m.data, m.from)
   elseif t == "left" then
     self:emit("left", m.index)
+  elseif t == "room_lost" then
+    -- the room ended under us (an error on the server): back in the lobby, ask again
+    self.room, self.state, self.history = nil, "ready", {}
+    self:emit("room_lost")
+    if self.want_join then self:join(self.want_join) end
   end
 end
 
@@ -652,6 +678,7 @@ function Host:leave(p, reason)
   self.by_conn[p.conn] = nil
   M.unroute(p.conn)
   if self.def.on_leave then self.def.on_leave(self, p, reason) end
+  if self.on_player_left then self.on_player_left(self, p, reason) end
   self:broadcast({ t = "left", index = p.index })
   if self.on_empty and self:count() == 0 then self.on_empty(self) end
 end

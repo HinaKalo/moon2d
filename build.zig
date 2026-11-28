@@ -29,14 +29,15 @@ pub fn build(b: *std.Build) !void {
     // Determinism: no a*b+c may be contracted into an FMA (the desktop CPU has FMA, wasm does not),
     // and the transcendental functions are renamed to the ones in src/core/detmath.zig (below), so
     // scripts compute the same bits on every target.
+    // The rename is a header forced into every Lua file (src/lua/moon_detmath.h): it reads the system
+    // <math.h> first, then renames, so libc headers that paste function names into other macros
+    // (glibc) stay intact. Plain -Dsin=moon_sin flags broke Linux builds.
+    // relative to the build root (the working directory of the compile step)
+    const detmath_h = "src/lua/moon_detmath.h";
     const lua_flags: []const []const u8 = if (is_web)
-        &.{ "-std=gnu99", "-fno-sanitize=undefined", "-ffp-contract=off", "-mllvm", "-enable-emscripten-sjlj" }
+        &.{ "-std=gnu99", "-fno-sanitize=undefined", "-ffp-contract=off", "-include", detmath_h, "-mllvm", "-enable-emscripten-sjlj" }
     else
-        &.{ "-std=gnu99", "-fno-sanitize=undefined", "-ffp-contract=off" };
-    // The rename also applies to <math.h>'s prototypes, which then declare the moon_ functions.
-    inline for (.{ "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "exp", "log", "log2", "log10", "pow" }) |f| {
-        lua_mod.addCMacro(f, "moon_" ++ f);
-    }
+        &.{ "-std=gnu99", "-fno-sanitize=undefined", "-ffp-contract=off", "-include", detmath_h };
     // Lua seeds its string hash from the clock and from addresses (ASLR), which changes the order of
     // pairs() over string keys from run to run and between targets. A fixed seed makes table
     // iteration reproducible, so replays and lockstep simulations stay in sync.

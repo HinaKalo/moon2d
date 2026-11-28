@@ -11,7 +11,7 @@
 -- { mode = "quick" | "create", code, kind } -> the peer is moved to a room, which answers "joined".
 -- Quick match fills open rooms of the kind first; "create" makes a private room with a 4-letter code.
 
-local M = { peers = {}, rooms = {}, codes = {}, tokens = {} }
+local M = { peers = {}, rooms = {}, codes = {}, tokens = {}, placed = {} }
 
 local netplay = require("moon.netplay")
 
@@ -43,6 +43,18 @@ function lobby.on_event(_, ev)
     M.peers[ev.conn] = { conn = ev.conn, state = "new" }
   elseif ev.type == "close" then
     M.peers[ev.conn] = nil
+    M.placed[ev.conn] = nil
+  elseif ev.type == "returned" then
+    -- its room ended (an error): the peer is the lobby's again and may ask for a room
+    local p = M.placed[ev.conn]
+    M.placed[ev.conn] = nil
+    if p then
+      p.state, p.room = "ready", nil
+      M.peers[ev.conn] = p
+      moon.net.send(ev.conn, { t = "room_lost" })
+    else
+      moon.net.close(ev.conn)
+    end
   elseif ev.type == "message" and peer then
     M.handle(peer, ev.data)
   end
@@ -106,12 +118,14 @@ function M.open_room(kind, private)
 end
 
 function M.place(peer, room)
-  peer.state = "room"
+  peer.state, peer.room = "room", room.id
   M.tokens[peer.token] = room.id
   room.count = room.count + 1
-  moon.net.assign(peer.conn, room.id)
+  -- the join request first: the room's VM sees it before anything the peer sends next
   moon.net.room_send(room.id, { t = "join", conn = peer.conn, name = peer.name, token = peer.token })
+  netplay.assign(peer.conn, room.id)
   M.peers[peer.conn] = nil
+  M.placed[peer.conn] = peer
 end
 
 ---Main VM of `moon2d serve`.
@@ -150,6 +164,7 @@ function M.start(port)
       local r = M.rooms[ev.from]
       local d = ev.data or {}
       if r and d.t == "count" then r.count, r.started = d.count, d.started end
+      if d.t == "gone" then M.placed[d.conn] = nil end
       if r and d.t == "closed" then
         if r.code then M.codes[r.code] = nil end
         M.rooms[ev.from] = nil
@@ -176,6 +191,8 @@ function M.room_main(room)
   local host = netplay.host(def, { id = room.id, code = args.code, kind = room.kind })
   local idle = 0
   host.on_empty = function() idle = 0 end
+  -- the lobby forgets peers that left from here
+  host.on_player_left = function(_, p) moon.net.lobby_send({ t = "gone", conn = p.conn }) end
   netplay.fallback = function(ev)
     if ev.type == "room" and ev.data and ev.data.t == "join" then
       host:join(ev.data.conn, ev.data)

@@ -41,26 +41,63 @@ pub const Tex = struct {
     }
 };
 
-var texs: std.ArrayList(Tex) = .empty;
+// Room VMs on server threads load images too (sprite sizes, atlases), so the pool is shared
+// between threads: slots live in fixed-size blocks that never move (a `tex(slot)` pointer stays
+// valid while other threads add slots), and every change to the pool happens under `pool_mutex`.
+const block_len = 256;
+const max_blocks = 256;
+var blocks: [max_blocks]?*[block_len]Tex = @splat(null);
+var slot_count: u32 = 0;
 var free_slots: std.ArrayList(u32) = .empty;
 var by_path: std.StringHashMapUnmanaged(u32) = .empty;
+var pool_mutex: std.Io.Mutex = .init;
+
+fn lockPool() void {
+    pool_mutex.lockUncancelable(engine.io);
+}
+
+fn unlockPool() void {
+    pool_mutex.unlock(engine.io);
+}
+
+/// A free slot, reset to an empty Tex. Caller holds the pool lock.
+fn allocSlotLocked() !u32 {
+    if (free_slots.pop()) |s| {
+        tex(s).* = .{};
+        return s;
+    }
+    const b = slot_count / block_len;
+    if (b >= max_blocks) return error.TooManyTextures;
+    if (blocks[b] == null) {
+        const blk = try engine.gpa.create([block_len]Tex);
+        blk.* = @splat(.{});
+        blocks[b] = blk;
+    }
+    const s = slot_count;
+    slot_count += 1;
+    return s;
+}
 
 fn allocSlot() !u32 {
-    if (free_slots.pop()) |s| return s;
-    try texs.append(engine.gpa, .{});
-    return @intCast(texs.items.len - 1);
+    lockPool();
+    defer unlockPool();
+    return allocSlotLocked();
 }
 
 pub fn tex(slot: u32) *Tex {
-    return &texs.items[slot];
+    return &blocks[slot / block_len].?[slot % block_len];
 }
 
 fn retain(slot: u32) void {
-    texs.items[slot].refs += 1;
+    lockPool();
+    defer unlockPool();
+    tex(slot).refs += 1;
 }
 
 fn releaseSlot(slot: u32) void {
-    var t = &texs.items[slot];
+    lockPool();
+    defer unlockPool();
+    var t = tex(slot);
     if (!t.alive) return;
     if (t.refs > 1) {
         t.refs -= 1;
@@ -104,13 +141,24 @@ fn loadImageFile(path: []const u8) !rl.Image {
 
 /// Load (or fetch from cache) a texture by path. Returns the slot with one reference taken.
 pub fn loadTexture(path: []const u8, filter: ?engine.Filter) !u32 {
-    if (by_path.get(path)) |slot| {
-        retain(slot);
-        return slot;
+    {
+        lockPool();
+        defer unlockPool();
+        if (by_path.get(path)) |slot| {
+            tex(slot).refs += 1;
+            return slot;
+        }
     }
     const img = try loadImageFile(path);
     defer rl.unloadImage(img);
-    const slot = try allocSlot();
+    lockPool();
+    defer unlockPool();
+    // another thread may have loaded the same file meanwhile
+    if (by_path.get(path)) |slot| {
+        tex(slot).refs += 1;
+        return slot;
+    }
+    const slot = try allocSlotLocked();
     errdefer free_slots.append(engine.gpa, slot) catch {};
     const t = tex(slot);
     t.* = .{ .alive = true, .refs = 1, .filter = filter orelse engine.conf.filter };
@@ -136,7 +184,11 @@ pub fn currentColor() Color {
 }
 
 pub fn onFileChanged(path: []const u8) void {
-    const slot = by_path.get(path) orelse return;
+    const slot = blk: {
+        lockPool();
+        defer unlockPool();
+        break :blk by_path.get(path) orelse return;
+    };
     const t = tex(slot);
     const img = loadImageFile(path) catch |e| {
         log.warn("reload {s}: {s}", .{ path, @errorName(e) });
@@ -644,11 +696,11 @@ pub fn drawTex(t: *const Tex, src_in: Rect, x: f32, y: f32, r: f32, sx: f32, sy:
     rl.drawTexturePro(t.tex, src, .{ .x = x, .y = y, .width = w, .height = h }, .{ .x = ox * @abs(sx), .y = oy * @abs(sy) }, std.math.radiansToDegrees(r), col);
 }
 
-const Drawable = struct { t: *Tex };
+const Drawable = struct { t: *Tex, slot: u32 };
 
 fn drawableAt(l: *c.State, idx: c_int) Drawable {
-    if (bind.testUser(l, Image, idx)) |img| return .{ .t = tex(img.slot) };
-    if (bind.testUser(l, Canvas, idx)) |cv| return .{ .t = tex(cv.slot) };
+    if (bind.testUser(l, Image, idx)) |img| return .{ .t = tex(img.slot), .slot = img.slot };
+    if (bind.testUser(l, Canvas, idx)) |cv| return .{ .t = tex(cv.slot), .slot = cv.slot };
     bind.raise(l, "bad argument #{d}: expected moon.Image or moon.Canvas, got {s}", .{ idx, bind.typeName(l, idx) });
 }
 
@@ -1104,7 +1156,7 @@ fn shader(source: []const u8) !Shader {
 
 fn batch(l: *c.State, d: bind.Any) !Batch {
     const dr = drawableAt(l, d.idx);
-    const slot: u32 = @intCast((@intFromPtr(dr.t) - @intFromPtr(texs.items.ptr)) / @sizeOf(Tex));
+    const slot = dr.slot;
     retain(slot);
     const data = try engine.gpa.create(BatchData);
     data.* = .{ .slot = slot };
@@ -1970,9 +2022,16 @@ pub fn shutdown() void {
     deferred.clearAndFree(engine.gpa);
     if (defer_arena_state) |*a| a.deinit();
     defer_arena_state = null;
-    for (texs.items) |*t| if (t.alive) t.release();
+    for (0..slot_count) |s| {
+        const t = tex(@intCast(s));
+        if (t.alive) t.release();
+    }
     for (shaders.items) |*s| if (s.refs > 0 and engine.canDraw() and s.sh.id != 0) rl.unloadShader(s.sh);
-    texs.clearAndFree(engine.gpa);
+    for (&blocks) |*b| if (b.*) |blk| {
+        engine.gpa.destroy(blk);
+        b.* = null;
+    };
+    slot_count = 0;
     free_slots.clearAndFree(engine.gpa);
     by_path.clearAndFree(engine.gpa);
     shaders.clearAndFree(engine.gpa);

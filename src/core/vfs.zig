@@ -53,6 +53,17 @@ pub const Vfs = struct {
     watched: std.StringHashMapUnmanaged(i96) = .empty,
     /// `watched` is updated on every read, and VM threads read files too.
     watch_lock: util.SpinLock = .{},
+    /// Room VMs, background save jobs and the main VM all write saves: one at a time, so a file
+    /// and its .tmp/.bak never interleave.
+    save_mutex: Io.Mutex = .init,
+
+    fn lockSaves(self: *Vfs) void {
+        self.save_mutex.lockUncancelable(self.io);
+    }
+
+    fn unlockSaves(self: *Vfs) void {
+        self.save_mutex.unlock(self.io);
+    }
 
     pub fn init(gpa: std.mem.Allocator, io: Io) Vfs {
         return .{ .gpa = gpa, .io = io };
@@ -373,6 +384,8 @@ pub const Vfs = struct {
 
     /// Raw write into the save directory (no checksum).
     pub fn saveWriteRaw(self: *Vfs, raw_name: []const u8, data: []const u8) !void {
+        self.lockSaves();
+        defer self.unlockSaves();
         var buf: [512]u8 = undefined;
         const name = try normalize(raw_name, &buf);
         const dir = try self.saveDir();
@@ -381,6 +394,8 @@ pub const Vfs = struct {
     }
 
     pub fn saveReadRaw(self: *Vfs, raw_name: []const u8) ![]u8 {
+        self.lockSaves();
+        defer self.unlockSaves();
         var buf: [512]u8 = undefined;
         const name = try normalize(raw_name, &buf);
         const dir = try self.saveDir();
@@ -392,6 +407,8 @@ pub const Vfs = struct {
 
     /// Atomic checksummed write: data -> name.tmp, name -> name.bak, name.tmp -> name.
     pub fn saveWrite(self: *Vfs, raw_name: []const u8, data: []const u8) !void {
+        self.lockSaves();
+        defer self.unlockSaves();
         var buf: [512]u8 = undefined;
         const name = try normalize(raw_name, &buf);
         const dir = try self.saveDir();
@@ -410,6 +427,8 @@ pub const Vfs = struct {
             defer file.close(self.io);
             try file.writeStreamingAll(self.io, header);
             try file.writeStreamingAll(self.io, data);
+            // on disk before it replaces the old file (a crash leaves the old one or the new one)
+            if (!is_emscripten) file.sync(self.io) catch {};
         }
         if (dir.statFile(self.io, name, .{})) |_| {
             dir.deleteFile(self.io, bak) catch {};
@@ -422,6 +441,8 @@ pub const Vfs = struct {
 
     /// Read a checksummed save; falls back to `.bak` when the main file is missing or corrupt.
     pub fn saveRead(self: *Vfs, raw_name: []const u8) !SaveRead {
+        self.lockSaves();
+        defer self.unlockSaves();
         var buf: [512]u8 = undefined;
         const name = try normalize(raw_name, &buf);
         if (self.saveReadVerified(name)) |d| return .{ .data = d, .from_backup = false } else |_| {}
@@ -442,6 +463,8 @@ pub const Vfs = struct {
     }
 
     pub fn saveExists(self: *Vfs, raw_name: []const u8) bool {
+        self.lockSaves();
+        defer self.unlockSaves();
         var buf: [512]u8 = undefined;
         const name = normalize(raw_name, &buf) catch return false;
         const dir = self.saveDir() catch return false;
@@ -450,6 +473,8 @@ pub const Vfs = struct {
     }
 
     pub fn saveRemove(self: *Vfs, raw_name: []const u8) !void {
+        self.lockSaves();
+        defer self.unlockSaves();
         var buf: [512]u8 = undefined;
         const name = try normalize(raw_name, &buf);
         const dir = try self.saveDir();
@@ -463,6 +488,8 @@ pub const Vfs = struct {
     }
 
     pub fn saveList(self: *Vfs, alloc: std.mem.Allocator, raw_dir: []const u8) ![][]const u8 {
+        self.lockSaves();
+        defer self.unlockSaves();
         var buf: [512]u8 = undefined;
         const path = try normalize(raw_dir, &buf);
         const dir = try self.saveDir();

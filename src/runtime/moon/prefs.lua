@@ -39,6 +39,8 @@ local function walk(key, create)
 end
 
 local function write()
+  -- server rooms share the save folder: their settings live in memory only
+  if moon._room then return end
   local ok, err = pcall(moon.fs.write_raw, M.file, moon.json.encode(load_all(), true))
   if not ok then moon.sys.log("warn", "prefs: cannot write " .. M.file .. ": " .. tostring(err)) end
 end

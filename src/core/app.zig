@@ -21,6 +21,7 @@ const font = @import("../modules/font.zig");
 const input = @import("../modules/input.zig");
 const hooks = @import("../modules/hooks.zig");
 const jobs = @import("jobs.zig");
+const signals = @import("signals.zig");
 const net = @import("../modules/net.zig");
 
 var state: enum { booting, running, failed } = .booting;
@@ -394,6 +395,7 @@ pub fn run() u8 {
     var pacer: Pacer = .{};
     if (engine.run_opts.serve or engine.run_opts.realtime) finerTimers();
     if (engine.run_opts.serve) {
+        if (comptime !engine.is_web) signals.install();
         if (comptime !engine.is_web) {
             if (engine.run_opts.bots > 0 and state == .running) {
                 const t = std.Thread.spawn(.{}, runBots, .{}) catch null;
@@ -414,7 +416,9 @@ pub fn run() u8 {
                 break;
             }
         }
+        if (signals.count() > 0) log.info("server: stopping (rooms save their worlds first)", .{});
         shutdown();
+        signals.finished.store(true, .release);
         return @max(exit_code, engine.exit_code_request);
     }
 
@@ -462,7 +466,10 @@ fn runBots() void {
         const name = std.fmt.bufPrint(&name_buf, "bot{d}", .{i + 1}) catch "bot";
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(a);
-        argv.appendSlice(a, &.{ self_exe, opts.game_path, "--headless", "--realtime", "--frames", frames, "--save-dir", ".moon-test-save/bots" }) catch {};
+        // every bot has its own save folder: its own prefs, device key and identity
+        var dir_buf: [64]u8 = undefined;
+        const save_dir = std.fmt.bufPrint(&dir_buf, ".moon-test-save/bots/{s}", .{name}) catch ".moon-test-save/bots";
+        argv.appendSlice(a, &.{ self_exe, opts.game_path, "--headless", "--realtime", "--frames", frames, "--save-dir", save_dir }) catch {};
         if (opts.install_dir) |d| argv.appendSlice(a, &.{ "--install-dir", d }) catch {};
         for (opts.mounts) |m| argv.appendSlice(a, &.{ "--mount", m }) catch {};
         argv.appendSlice(a, &.{ "--", port, name }) catch {};
@@ -529,6 +536,9 @@ fn finerTimers() void {
 /// until stopped or until its Lua code fails.
 fn runRoom(room_id: u32, kind: []const u8, args: []const u8, stop: *std.atomic.Value(bool)) void {
     net.setRoomInbox(room_id);
+    jobs.vm_id = room_id;
+    // after the VM is gone: results still on their way are freed, not delivered
+    defer jobs.forgetVm(room_id);
     engine.tick_dt = if (engine.conf.tick_rate > 0) 1.0 / @as(f64, @floatFromInt(engine.conf.tick_rate)) else 1.0 / 60.0;
     engine.tick = 0;
     engine.time = 0;
@@ -555,16 +565,38 @@ fn runRoom(room_id: u32, kind: []const u8, args: []const u8, stop: *std.atomic.V
         return;
     };
     var pacer: Pacer = .{};
+    var crashed = false;
     while (!stop.load(.acquire)) {
         if (!pacer.due()) continue;
         engine.tick += 1;
         engine.time += engine.tick_dt;
+        // this room's background results (HTTP...), like the main VM's
+        jobs.deliver(l) catch {
+            crashed = true;
+            break;
+        };
         _ = vm.callMoon(l, "_tick", &.{engine.tick_dt}) catch {
-            log.err("room {d} ({s}) stopped after an error", .{ room_id, kind });
-            return;
+            crashed = true;
+            break;
         };
         if (engine.quit_requested) break;
     }
+    if (crashed) {
+        log.err("room {d} ({s}) stopped after an error", .{ room_id, kind });
+        // the room's quit handler sees moon._room.crashed (it may still save, or write a crash log)
+        if (c.lua_getglobal(l, "moon") == c.TTABLE) {
+            if (c.lua_getfield(l, -1, "_room") == c.TTABLE) {
+                c.lua_pushboolean(l, 1);
+                c.lua_setfield(l, -2, "crashed");
+            }
+            c.lua_pop(l, 1);
+        }
+        c.lua_pop(l, 1);
+    }
+    // the room saves on the way out (stop, quit, server shutdown, or after an error)
+    _ = vm.callMoon(l, "_quit", &.{}) catch {
+        log.err("room {d} ({s}): its quit handler failed", .{ room_id, kind });
+    };
 }
 
 fn shutdown() void {
@@ -572,8 +604,9 @@ fn shutdown() void {
         _ = vm.callMoon(l, "_quit", &.{}) catch {};
         vm.destroy(l);
     }
-    jobs.shutdown();
+    // rooms first: they stop (and save) while background jobs still run
     net.shutdown();
+    jobs.shutdown();
     input.shutdown();
     hooks.shutdown();
     gfx.shutdown();

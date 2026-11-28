@@ -557,7 +557,7 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `loopback` | `` | `integer, integer` | Two connected ends inside this process (client, server): listen-server games and tests. |
 | `send` | `conn: integer, value: any, opts?: {unreliable?: boolean}` | `boolean` | Send a value (moon.pack encoded). Unreliable sends may be dropped by the network simulator. |
 | `close` | `conn: integer` | `` | Close a connection (a 'close' event reaches the other side). |
-| `poll` | `` | `{type: 'open'\|'message'\|'close'\|'room', conn: integer, data?: any, reason?: string, from?: integer}[]` | Events delivered to this VM since the last poll (in arrival order). |
+| `poll` | `` | `{type: 'open'\|'message'\|'close'\|'room'\|'http'\|'returned', conn: integer, data?: any, reason?: string, from?: integer}[]` | Events delivered to this VM since the last poll (in arrival order). 'returned': a room ended with this connection in it and handed it back to the main VM. |
 | `sim` | `conn: integer?, opts: {latency?: number, jitter?: number, loss?: number}` | `` | Network simulation (milliseconds; loss 0..1 of unreliable messages) for one connection's incoming events, or the default for new ones with nil. |
 | `stats` | `conn: integer` | `{bytes_in: integer, bytes_out: integer, msgs_in: integer, msgs_out: integer, open: boolean}?` | Traffic counters of a connection. |
 | `assign` | `conn: integer, room: integer` | `boolean` | Server: route a connection's future events to a room VM (0 = back to the main VM). |
@@ -570,6 +570,12 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `http_serve` | `on: boolean` | `` | Server: hand plain HTTP requests on the listening port to this VM as 'http' events (moon.server does this for server/routes). |
 | `respond` | `request: integer, status: integer, body?: string, headers?: table<string, string>` | `boolean` | Answer an 'http' event (its conn is the request id). |
 | `static` | `prefix: string, dir: string` | `` | Server: serve files under a URL prefix from a directory on disk, natively (e.g. '/play/' -> the web build). index.html for directories. |
+| `send_packed` | `conn: integer, bytes: string, opts?: {unreliable?: boolean}` | `boolean` | Send bytes that already are a moon.pack value (moon.pack.encode): encode once, send to many. |
+| `pending` | `conn: integer` | `integer` | Bytes queued for the connection and not written to its socket yet (a slow peer's backlog). |
+| `transport` | `conn: integer` | `'ws'\|'web'\|'loopback'?` | How the connection travels: desktop WebSocket, browser WebSocket, or in-process loopback. |
+| `configure` | `conn: integer?, opts: {max_message?: integer, max_queue?: integer, ping?: number, timeout?: number}` | `` | Limits of one connection, or the defaults for new ones with nil: largest incoming message (bytes, server peers; default 1 MB), send backlog before a slow peer is dropped (default 8 MB), seconds idle before a ping (10) and seconds silent before the connection closes (30; 0 = never). |
+| `owner` | `conn: integer` | `integer?` | The VM that receives the connection's events (0 = main VM, else a room id). |
+| `requeue` | `conn: integer, events: {type: 'open'\|'message'\|'close', data?: any, reason?: string}[]` | `` | Hand events this VM polled but did not handle to the connection's current owner, ahead of what arrived since (moon.netplay.pump does this when a connection moves mid-batch). |
 
 ## moon.db
 
