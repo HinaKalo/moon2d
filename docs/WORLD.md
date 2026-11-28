@@ -86,8 +86,10 @@ return { components = { "poison", "health" }, order = 10, side = "both",
          update = function(e, dt, world) e:damage(e.poison.dps * dt) end }
 ```
 
-`side = "client"` systems also run in mirrored worlds (authoritative multiplayer); the others run
-where the simulation runs.
+Each world has a side: `moon.world.new({ side = "server" })`, `"client"` or `"both"` (the default,
+`moon.world.side`). Systems marked `side = "client"` or `"server"` run only in worlds of that side;
+`side = "client"` systems also run in mirrored worlds. A room host's world is `"server"` and a
+session's mirror `"client"`, so a listen server can run both in one VM.
 
 ## Levels
 

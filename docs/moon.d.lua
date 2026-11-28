@@ -2054,6 +2054,109 @@ function moon.pack.deflate(bytes, level) end
 ---@return string
 function moon.pack.inflate(bytes, max) end
 
+---@class moon.replica
+moon.replica = {}
+
+---Snapshot encoder for a room. sleep = frames without a change after which an entity is re-read only every `rescan` frames (default 0 = always read; rescan default 4).
+---@param opts? {sleep?: integer, rescan?: integer}
+---@return moon.Replica
+function moon.replica.new(opts) end
+
+---@class moon.Replica
+local Replica = {}
+
+---Start a send frame; returns its number (1, 2, ...). Put every synced entity, then call finish.
+---@return integer
+function Replica:frame() end
+
+---Read and encode the entity's fields (reads id, prefab once, x/y for the area of interest). Pass the same `fields` table for every entity of a kind and do not change it. always = in every view; priority = weight under a byte budget (default 1).
+---@param e table
+---@param fields string[]
+---@param always? boolean
+---@param priority? number
+function Replica:put(e, fields, always, priority) end
+
+---End the frame: entities not put since frame() are gone. Returns the number of entities.
+---@return integer
+function Replica:finish() end
+
+---The entity is leaving without being destroyed (a stashed player): views list it under `out`, not `gone`. Call before it stops being put.
+---@param id integer
+---@return boolean
+function Replica:vanish(id) end
+
+---Re-read a sleeping entity at its next put (after a change made while it slept).
+---@param id integer
+---@return boolean
+function Replica:touch(id) end
+
+---A client's view. acked = the baseline is what the client acknowledged (unreliable transports), else what was sent; budget = bytes of entities per snapshot (0 = no limit).
+---@param opts? {acked?: boolean, budget?: integer}
+---@return moon.ReplicaView
+function Replica:view(opts) end
+
+---The entity was put in the current frame (or the last finished one).
+---@param id integer
+---@return boolean
+function Replica:has(id) end
+
+---Number of live entities.
+---@return integer
+function Replica:count() end
+
+---Entities, frame number, fields read and entities skipped as asleep in the current frame, field lists.
+---@return {entities: integer, frame: integer, reads: integer, asleep: integer, layouts: integer}
+function Replica:stats() end
+
+---@class moon.ReplicaView
+local ReplicaView = {}
+
+---Area of interest: a circle (an entity the client knows stays until it is `margin` beyond it, default r/8). No arguments: everything.
+---@param x? number
+---@param y? number
+---@param r? number
+---@param margin? number
+function ReplicaView:focus(x, y, r, margin) end
+
+---Area of interest: a rectangle (corners), with a margin for known entities (default 0).
+---@param x0 number
+---@param y0 number
+---@param x1 number
+---@param y1 number
+---@param margin? number
+function ReplicaView:area(x0, y0, x1, y1, margin) end
+
+---The client's own entity: always in view and first under a budget.
+---@param id? integer
+function ReplicaView:own(id) end
+
+---Bytes of entities per snapshot (0 = no limit). The own entity always goes.
+---@param bytes integer
+function ReplicaView:set_budget(bytes) end
+
+---The snapshot for this client as MessagePack bytes (send with moon.net.send_packed): header's entries plus ents / gone / out / seq / full. nil when nothing changed (unless force).
+---@param header? table
+---@param force? boolean
+---@return string?
+function ReplicaView:snapshot(header, force) end
+
+---Acked views: the client received the snapshot with this seq. false when it is unknown or too old (64 snapshots).
+---@param seq integer
+---@return boolean
+function ReplicaView:ack(seq) end
+
+---Forget what the client has: the next snapshot is full (a reconnect).
+function ReplicaView:reset() end
+
+---The client has this entity (acked views: acknowledged).
+---@param id integer
+---@return boolean
+function ReplicaView:knows(id) end
+
+---Entities the client has, changed entities waiting for budget, size and entity count of the last snapshot.
+---@return {known: integer, pending: integer, bytes: integer, ents: integer}
+function ReplicaView:stats() end
+
 ---@class moon.http
 moon.http = {}
 

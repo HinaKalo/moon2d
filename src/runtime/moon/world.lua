@@ -72,7 +72,7 @@ M.Entity = Entity
 
 ---Prefab fields that describe the prefab rather than each entity (kept out of entity data):
 ---rpc tables of functions, netplay settings.
-M.static_fields = { rpc = true, rpc_public = true, sync = true, net = true, net_always = true }
+M.static_fields = { rpc = true, rpc_public = true, sync = true, net = true, net_always = true, net_priority = true }
 
 local function resolve(name, seen)
   local def = M.prefabs[name]
@@ -145,7 +145,9 @@ function M.system(name, def)
   return def
 end
 
--- which side this VM plays: "both" (single player), "client" or "server"
+-- the default side of new worlds: "both" (single player), "client" or "server". Each world has
+-- its own (W.side, from moon.world.new({ side = ... })): a listen server runs a server world and a
+-- client mirror in one VM. Systems with side = "client" / "server" run only in worlds of that side.
 M.side = "both"
 
 ---Register a prop kind (static world object stored natively by moon.props): def = {
@@ -376,6 +378,7 @@ M.World = World
 ---Large worlds: chunk (pixels; turns on the spatial index and sleeping), active_radius (chunks
 ---around each anchor that stay awake, default 2), index = true (spatial index without sleeping),
 ---index_cell (query bucket size, default 128), draw_margin (pixels around W.view still drawn).
+---side = "both" | "client" | "server" (default moon.world.side): which systems run.
 function M.new(opts)
   opts = opts or {}
   local w = setmetatable({
@@ -383,7 +386,7 @@ function M.new(opts)
     gravity = opts.gravity or 0, ysort = opts.ysort ~= false,
     layers = opts.layers or M.layers, listeners = {}, tick = 0,
     cell_size = opts.cell_size or 64, updating = 0, systems = opts.systems,
-    draw_margin = opts.draw_margin or 96,
+    draw_margin = opts.draw_margin or 96, side = opts.side or M.side,
   }, World)
   w.layer_index = {}
   for i, l in ipairs(w.layers) do w.layer_index[l] = i end
@@ -493,6 +496,7 @@ function World:flush()
     local gone = rawget(e, "_vanish")
     if gone then
       if e.on_vanish then e:on_vanish(gone) end
+      if self.on_vanished then self.on_vanished(e, gone) end
     elseif e.on_destroy then
       e:on_destroy()
     end
@@ -663,12 +667,13 @@ local function copy_into(dst, list)
   return dst, n
 end
 
-local function side_ok(s)
-  return not (s.side and s.side ~= "both" and M.side ~= "both" and s.side ~= M.side)
+local function side_ok(w, s)
+  local side = w.side or M.side
+  return not (s.side and s.side ~= "both" and side ~= "both" and s.side ~= side)
 end
 
 local function run_system(w, s, dt)
-  if not side_ok(s) then return end
+  if not side_ok(w, s) then return end
   if s.pre then s.pre(w, dt) end
   local fn = s.update
   if fn then
@@ -691,7 +696,7 @@ end
 
 -- chunked worlds: systems see the awake entities only (in id order)
 local function run_system_active(w, s, dt, list, n)
-  if not side_ok(s) then return end
+  if not side_ok(w, s) then return end
   if s.pre then s.pre(w, dt) end
   local fn = s.update
   if fn then

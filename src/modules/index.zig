@@ -27,6 +27,7 @@ pub const all = .{
     @import("path.zig"),
     @import("fx.zig"),
     @import("pack.zig"),
+    @import("replica.zig"),
     @import("http.zig"),
     @import("net.zig"),
     @import("db.zig"),

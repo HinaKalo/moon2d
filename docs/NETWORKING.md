@@ -101,13 +101,24 @@ Each desktop WebSocket has its own writer thread, so `send` never waits for the 
 
 The room owns the world and clients mirror it. This works for any genre and any player count.
 
-- **Snapshots.** Each synced field is packed and compared byte for byte with what that client
-  last received. Only the changes are sent, so there are no dirty flags and Lua code can change
-  tables freely.
-  - Set the fields with the prefab's `sync = { "x", "y", "hp" }`. The default is position,
-    animation, health and state.
+- **Snapshots.** Every send (`send_every` ticks, 2 by default), `moon.replica` packs each synced
+  field once, natively, and compares it byte for byte with the last frame. Each client gets the
+  fields changed since what it last received, copied from those bytes, so the cost does not grow
+  with fields times players. There are no dirty flags: Lua code can change tables freely.
+  - Set the fields with the prefab's `sync = { "x", "y", "hp" }` (inherited through `extends`).
+    The default is position, animation, health and state.
   - Components declared with `sync = true` are added automatically.
+  - Only the entity's own fields travel (prefab defaults are copied into entities, methods do not
+    travel). A field set to nil is sent as nil.
   - Entities with `net = false` or `transient = true` stay on the server.
+- **Bandwidth.** Room `net_budget = 4000` limits the entity bytes of one snapshot. The player's own
+  entity always goes first, then the entities that waited longest, weighted by `net_priority`
+  (prefab or entity, default 1) and, with a radius area of interest, by closeness. The rest follow
+  in the next snapshots.
+- **Large worlds.** Room `net_sleep = true` (or a number of sends, 30 with `true`) re-reads
+  entities that have not changed for that long only every `net_rescan` sends (4); entities that
+  receive input are read every time. After changing a sleeping entity from code that should show
+  at once, call `room.replica:touch(e.id)`.
 - **Interpolation.** Other entities are drawn about 100 ms behind (`interp`), blended between
   snapshots.
 - **Prediction.** The client applies its own input immediately with the prefab's
@@ -117,8 +128,12 @@ The room owns the world and clients mirror it. This works for any genre and any 
   - A tick with no input moves nothing.
   - A backlog of inputs drains two per tick.
 - **Area of interest.** With room `aoi = 200`, a client receives only entities within that range
-  of its own. Entities that leave the range are removed on the client and arrive in full when
-  they come back. Use `net_always = true` for entities everyone must see.
+  of its own entity; `aoi = { w = 640, h = 360, margin = 32 }` uses a rectangle around it, and
+  `aoi = function(room, p, view)` sets `view:focus(x, y, r)` or `view:area(x0, y0, x1, y1)` itself.
+  An entity stays until it is a margin (r / 8) past the edge, so it does not flicker at the border.
+  Entities that leave arrive as `out` and vanish on the client (`on_vanish`, not `on_destroy`);
+  destroyed ones arrive as `gone`. Both come back in full. Use `net_always = true` for entities
+  everyone must see.
 - **Lag compensation.** `room:rewind(p, fn)` moves the other entities back to where player `p`
   saw them, runs `fn`, and then restores them. Do hit checks for that player's shots inside `fn`.
 - **Discrete actions.** Send discrete actions as messages (`session:message`), or as RPCs that a
@@ -132,7 +147,13 @@ The room owns the world and clients mirror it. This works for any genre and any 
   Clients call them with `session:rpc(entity, "use_item", { slot = 2 })`. The player entity from
   `spawn_player` is owned by that player.
 - **Systems.** In a mirrored world, only systems marked `side = "client"` run, plus animation.
-  The server's systems do the game logic.
+  The server's systems do the game logic. The room's world has `side = "server"`, so
+  `side = "client"` systems never run there.
+- **Lower level.** `moon.replica.new()` gives the encoder alone: `rep:frame()`, `rep:put(e, fields)`
+  for each entity, `rep:finish()`, then one `rep:view()` per client and `view:snapshot(header)` for
+  `moon.net.send_packed`. A view created with `{ acked = true }` keeps the frame the client
+  acknowledged (`view:ack(seq)`) as its baseline and repeats changes until then, for unreliable
+  transports.
 
 ## Sync mode 2: rollback
 

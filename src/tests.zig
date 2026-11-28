@@ -17,6 +17,7 @@ test {
     std.testing.refAllDecls(@import("modules/rng.zig"));
     std.testing.refAllDecls(@import("modules/physics.zig"));
     std.testing.refAllDecls(@import("modules/space.zig"));
+    std.testing.refAllDecls(@import("modules/replica.zig"));
     std.testing.refAllDecls(@import("modules/props.zig"));
     std.testing.refAllDecls(@import("modules/terrain.zig"));
     std.testing.refAllDecls(@import("modules/gen.zig"));

@@ -134,78 +134,75 @@ end
 
 local default_sync = { "x", "y", "flip", "vel", "anim", "health", "state", "hidden", "color", "scale", "angle" }
 
--- fields of an entity that travel in snapshots
+-- the field list of an entity's prefab (its `sync`, inherited through extends, plus x and y; or
+-- the defaults) and the components declared with sync = true. One table per prefab: moon.replica
+-- recognizes it, and fields that are nil or functions on an entity are simply not sent.
+local field_lists = setmetatable({}, { __mode = "k" })
 local function sync_fields(e)
-  local def = moon.world.prefabs[e.prefab] or {}
-  local list = def.sync
-  local out = {}
+  local mt = getmetatable(e)
+  local list = mt and field_lists[mt]
+  if list then return list end
+  list = {}
   local seen = {}
   local function add(k)
-    if not seen[k] and e[k] ~= nil and type(e[k]) ~= "function" then
+    if not seen[k] then
       seen[k] = true
-      out[#out + 1] = k
+      list[#list + 1] = k
     end
   end
-  if list then
-    for _, k in ipairs(list) do add(k) end
+  local own = e.sync
+  if type(own) == "table" then
+    for _, k in ipairs(own) do add(k) end
     add("x")
     add("y")
   else
     for _, k in ipairs(default_sync) do add(k) end
   end
+  local comps = {}
   for name, c in pairs(moon.world.components) do
-    if c.sync then add(name) end
+    if c.sync then comps[#comps + 1] = name end
   end
-  return out
+  table.sort(comps)
+  for _, name in ipairs(comps) do add(name) end
+  if mt then field_lists[mt] = list end
+  return list
 end
 M.sync_fields = sync_fields
 
 local function synced(e)
-  if e._dead or e.transient then return false end
-  local def = moon.world.prefabs[e.prefab] or {}
-  return def.net ~= false
+  return not (e._dead or e.transient) and e.net ~= false
+end
+M.synced = synced
+
+-- per prefab (resolved metatable): field list and net settings, read once
+local net_kinds = setmetatable({}, { __mode = "k" })
+local function net_kind(e)
+  local mt = getmetatable(e)
+  local k = mt and net_kinds[mt]
+  if k then return k end
+  k = { fields = sync_fields(e), net = e.net ~= false, always = e.net_always == true, priority = e.net_priority }
+  if mt then net_kinds[mt] = k end
+  return k
 end
 
----Build the snapshot for one viewer: changed fields against what that viewer already has
----(`base`: id -> field -> bytes, updated in place). WebSocket keeps order, so the baseline is
----simply what was sent last. `visible(e)` (optional) limits it to the viewer's area of interest:
----entities that leave it are sent as gone, and arrive in full when they come back.
-function M.encode_snapshot(world, base, full, visible)
-  local ents, gone = {}, {}
-  local seen = {}
+---Put a world's synced entities into a moon.replica frame (Host:update does this every send).
+---net, net_always and net_priority come from the prefab, or from the entity itself when set there.
+function M.replicate(rep, world)
+  rep:frame()
+  local put = rep.put
   for _, e in ipairs(world.entities) do
-    if synced(e) and (not visible or visible(e)) then
-      seen[e.id] = true
-      local b = base[e.id]
-      local fresh = b == nil or full
-      if not b then
-        b = {}
-        base[e.id] = b
+    if not (rawget(e, "_dead") or rawget(e, "transient")) then
+      local k = net_kind(e)
+      local net = rawget(e, "net")
+      if net == nil then net = k.net end
+      if net then
+        local always = rawget(e, "net_always")
+        if always == nil then always = k.always end
+        put(rep, e, k.fields, always == true, rawget(e, "net_priority") or k.priority)
       end
-      local changes
-      for _, k in ipairs(sync_fields(e)) do
-        local bytes = pack.encode(e[k], { skip = true })
-        if fresh or b[k] ~= bytes then
-          b[k] = bytes
-          changes = changes or {}
-          changes[k] = e[k]
-        end
-      end
-      if fresh then
-        changes = changes or {}
-        changes.prefab = e.prefab
-      end
-      if changes then ents[e.id] = changes end
     end
   end
-  for id in pairs(base) do
-    if not seen[id] then
-      gone[#gone + 1] = id
-      base[id] = nil
-    end
-  end
-  table.sort(gone)
-  return ents, gone
+  rep:finish()
 end
 
 -- ------------------------------------------------------------------ client session
@@ -238,7 +235,7 @@ function M.session(conn, opts)
   opts = opts or {}
   local s = setmetatable({
     conn = conn, name = opts.name or "player", token = opts.token, state = "connecting",
-    world = opts.world or moon.world.new(opts.world_opts), interp = opts.interp or 0.1,
+    world = opts.world or moon.world.new(opts.world_opts or { side = "client" }), interp = opts.interp or 0.1,
     seq = 0, history = {}, server_tick = 0, tick_dt = moon.sys.tick_dt(), on = opts.on or {},
     rtt = 0, you = nil, rollback = nil, queue = {},
   }, Session)
@@ -414,25 +411,33 @@ function Session:apply_snapshot(m)
       if not (m.ents and m.ents[e.id]) then e:kill() end
     end
   end
+  -- destroyed on the server (on_destroy runs), or only out of this client's view (vanish)
   for _, id in ipairs(m.gone or {}) do
     local e = w:get(id)
     if e then e:kill() end
   end
+  for _, id in ipairs(m.out or {}) do
+    local e = w:get(id)
+    if e then e:vanish("out") end
+  end
+  if m.gone or m.out then w:flush() end
   local now_t = m.tick * self.tick_dt
   for id, f in pairs(m.ents or {}) do
     local e = w:get(id)
     if not e then
       local props = {}
-      for k, v in pairs(f) do if k ~= "prefab" then props[k] = v end end
+      for k, v in pairs(f) do if k ~= "prefab" and k ~= "_nil" then props[k] = v end end
       props.id = id
       e = w:spawn(f.prefab, props)
+      for _, k in ipairs(f._nil or {}) do e[k] = nil end
       e._remote = id ~= self.you
       e._interp = { { t = now_t, x = e.x, y = e.y } }
     else
       local own = id == self.you
       for k, v in pairs(f) do
-        if k ~= "prefab" and not (k == "x" or k == "y") then e[k] = v end
+        if k ~= "prefab" and k ~= "_nil" and not (k == "x" or k == "y") then e[k] = v end
       end
+      for _, k in ipairs(f._nil or {}) do e[k] = nil end
       if own then
         if f.x then e._sx = f.x end
         if f.y then e._sy = f.y end
@@ -676,8 +681,15 @@ function M.host(def, opts)
   }, Host)
   h.seat_grace = M.seat_grace(def, h.mode)
   if h.mode == "authoritative" or def.world then
-    h.world = moon.world.new(type(def.world) == "table" and def.world or {})
+    local wopts = {}
+    for k, v in pairs(type(def.world) == "table" and def.world or {}) do wopts[k] = v end
+    wopts.side = wopts.side or "server"
+    h.world = moon.world.new(wopts)
     if def.level then h.level = moon.level.load(h.world, def.level) end
+    -- snapshots: each field encoded once per send, compared natively (moon.replica)
+    local sleep = def.net_sleep == true and 30 or def.net_sleep or 0
+    h.replica = moon.replica.new({ sleep = sleep, rescan = def.net_rescan or 4 })
+    h.world.on_vanished = function(e) h.replica:vanish(e.id) end
   end
   h.persist = M.persist_opts(def)
   local fresh = false
@@ -906,7 +918,7 @@ function Host:join(conn, info)
     self.by_conn[conn] = p
     M.route(conn, self)
     moon.net.send(conn, { t = "joined", room = self.id, index = p.index, mode = self.mode, code = self.code, resumed = true, ack = p.ack })
-    if self.world then p.base = {} end
+    if p.rep then p.rep:reset() end
     if was_away then
       self:broadcast({ t = "rejoined", index = p.index }, p)
       if self.on_seat_back then self.on_seat_back(self, p) end
@@ -920,7 +932,8 @@ function Host:join(conn, info)
     return nil
   end
   p = { conn = conn, index = index, name = info.name or ("player" .. index), token = info.token, identity = info.identity,
-        connected = true, state = "online", inputs = {}, last_input = {}, ack = 0, base = {} }
+        connected = true, state = "online", inputs = {}, last_input = {}, ack = 0 }
+  if self.replica then p.rep = self.replica:view({ budget = self.def.net_budget }) end
   self.players[index] = p
   self.by_conn[conn] = p
   M.route(conn, self)
@@ -1085,43 +1098,60 @@ function Host:on_event(ev)
 end
 
 ---Area of interest for player p: room def `aoi = radius` sends only entities within that distance
----of the player's entity (prefabs with net_always = true, and the player's own entity, always go).
-function Host:visibility(p)
-  local r = self.def.aoi
-  if not r then return nil end
+---of the player's entity, `aoi = { w = 640, h = 360, margin = 64 }` those inside a rectangle around
+---it, `aoi = function(room, p, view)` sets the view itself (view:focus / view:area). Prefabs with
+---net_always = true, and the player's own entity, always go.
+function Host:focus(p)
+  local v, aoi = p.rep, self.def.aoi
+  v:own(p.entity)
+  if not aoi then return end
+  if type(aoi) == "function" then return aoi(self, p, v) end
   local me = p.entity and self.world:get(p.entity)
-  if not me then return nil end
-  local r2 = r * r
-  return function(e)
-    if e == me or e.net_always then return true end
-    local dx, dy = e.x - me.x, e.y - me.y
-    return dx * dx + dy * dy <= r2
+  if not me then return v:focus() end
+  if type(aoi) == "table" then
+    local hw, hh = (aoi.w or 640) / 2, (aoi.h or 360) / 2
+    v:area(me.x - hw, me.y - hh, me.x + hw, me.y + hh, aoi.margin or 32)
+  else
+    v:focus(me.x, me.y, aoi, aoi / 8)
   end
 end
 
----Positions of the synced entities over the last second, for lag compensation.
+---Positions of the synced entities over the last second, for lag compensation (a ring of frames
+---reused tick after tick: ids, xs, ys arrays and their length n).
 function Host:record_history()
-  local frame = {}
-  for _, e in ipairs(self.world.entities) do
-    if not e._dead then frame[e.id] = { e.x, e.y } end
-  end
+  local len = self.def.history or 60
   self.history = self.history or {}
-  self.history[self.tick] = frame
-  self.history[self.tick - (self.def.history or 60)] = nil
+  local frame = self.history[self.tick % len]
+  if not frame then
+    frame = { ids = {}, xs = {}, ys = {}, n = 0 }
+    self.history[self.tick % len] = frame
+  end
+  local ids, xs, ys, n = frame.ids, frame.xs, frame.ys, 0
+  for _, e in ipairs(self.world.entities) do
+    if not e._dead then
+      n = n + 1
+      ids[n], xs[n], ys[n] = e.id, e.x, e.y
+    end
+  end
+  for i = n + 1, frame.n do ids[i], xs[i], ys[i] = nil, nil, nil end
+  frame.n, frame.tick = n, self.tick
 end
 
 ---Lag compensation: run fn() with every other entity moved back to where player p saw it (the
 ---server tick its client was showing when it sent its latest input), then put them back.
 ---Hit checks for p's shots go inside: room:rewind(p, function() ... world:query_rect ... end).
 function Host:rewind(p, fn)
-  local frame = p.view and self.history and self.history[p.view]
-  if not frame then return fn() end
+  local len = self.def.history or 60
+  local frame = p.view and self.history and self.history[p.view % len]
+  if not frame or frame.tick ~= p.view then return fn() end
   local moved = {}
-  for _, e in ipairs(self.world.entities) do
-    local at = frame[e.id]
-    if at and e.id ~= p.entity and (e.x ~= at[1] or e.y ~= at[2]) then
+  local ids, xs, ys = frame.ids, frame.xs, frame.ys
+  for i = 1, frame.n do
+    local e = self.world:get(ids[i])
+    local x, y = xs[i], ys[i]
+    if e and not e._dead and e.id ~= p.entity and (e.x ~= x or e.y ~= y) then
       moved[#moved + 1] = { e, e.x, e.y }
-      e.x, e.y = at[1], at[2]
+      e.x, e.y = x, y
     end
   end
   local ok, a, b, c = pcall(fn)
@@ -1173,7 +1203,10 @@ function Host:update(dt)
         if not m then break end
         p.last_input, p.ack = m.input, m.seq
         if m.view then p.view = m.view end
-        if e and e.apply_input then e:apply_input(m.input, dt) end
+        if e and e.apply_input then
+          e:apply_input(m.input, dt)
+          if self.replica then self.replica:touch(e.id) end
+        end
       end
     end
   end
@@ -1182,12 +1215,15 @@ function Host:update(dt)
     self.world:update(dt)
     self:record_history()
     if self.tick % self.send_every == 0 then
+      M.replicate(self.replica, self.world)
       for _, p in pairs(self.players) do
-        if p.connected then
-          local full = next(p.base) == nil
-          local ents, gone = M.encode_snapshot(self.world, p.base, false, self:visibility(p))
-          if full or next(ents) or #gone > 0 then
-            moon.net.send(p.conn, { t = "snap", tick = self.tick, ack = p.ack, you = p.entity, ents = ents, gone = gone, full = full or nil })
+        if p.connected and p.rep then
+          self:focus(p)
+          -- an acknowledgement alone is worth a message: the client's prediction drops those inputs
+          local bytes = p.rep:snapshot({ t = "snap", tick = self.tick, ack = p.ack, you = p.entity }, p.ack ~= p.sent_ack)
+          if bytes then
+            moon.net.send_packed(p.conn, bytes)
+            p.sent_ack = p.ack
           end
         end
       end

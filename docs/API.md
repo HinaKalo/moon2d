@@ -542,6 +542,40 @@ Colors (`color`) accept `0xRRGGBBAA`, `"#rrggbb[aa]"`, a name like `"red"`, or `
 | `deflate` | `bytes: string, level?: integer` | `string` | Compress bytes as a raw deflate stream (RFC 1951; level 1 fastest .. 9 smallest, default 6). Saves and big payloads; network messages are compressed natively (moon.net.configure compress). |
 | `inflate` | `bytes: string, max?: integer` | `string` | Decompress a raw deflate stream. Raises on malformed input or when the result would exceed `max` bytes (default 256 MB). |
 
+## moon.replica
+
+| function | params | returns | description |
+|---|---|---|---|
+| `new` | `opts?: {sleep?: integer, rescan?: integer}` | `moon.Replica` | Snapshot encoder for a room. sleep = frames without a change after which an entity is re-read only every `rescan` frames (default 0 = always read; rescan default 4). |
+
+### moon.Replica
+
+| method | params | returns | description |
+|---|---|---|---|
+| `:frame` | `` | `integer` | Start a send frame; returns its number (1, 2, ...). Put every synced entity, then call finish. |
+| `:put` | `e: table, fields: string[], always?: boolean, priority?: number` | `` | Read and encode the entity's fields (reads id, prefab once, x/y for the area of interest). Pass the same `fields` table for every entity of a kind and do not change it. always = in every view; priority = weight under a byte budget (default 1). |
+| `:finish` | `` | `integer` | End the frame: entities not put since frame() are gone. Returns the number of entities. |
+| `:vanish` | `id: integer` | `boolean` | The entity is leaving without being destroyed (a stashed player): views list it under `out`, not `gone`. Call before it stops being put. |
+| `:touch` | `id: integer` | `boolean` | Re-read a sleeping entity at its next put (after a change made while it slept). |
+| `:view` | `opts?: {acked?: boolean, budget?: integer}` | `moon.ReplicaView` | A client's view. acked = the baseline is what the client acknowledged (unreliable transports), else what was sent; budget = bytes of entities per snapshot (0 = no limit). |
+| `:has` | `id: integer` | `boolean` | The entity was put in the current frame (or the last finished one). |
+| `:count` | `` | `integer` | Number of live entities. |
+| `:stats` | `` | `{entities: integer, frame: integer, reads: integer, asleep: integer, layouts: integer}` | Entities, frame number, fields read and entities skipped as asleep in the current frame, field lists. |
+
+### moon.ReplicaView
+
+| method | params | returns | description |
+|---|---|---|---|
+| `:focus` | `x?: number, y?: number, r?: number, margin?: number` | `` | Area of interest: a circle (an entity the client knows stays until it is `margin` beyond it, default r/8). No arguments: everything. |
+| `:area` | `x0: number, y0: number, x1: number, y1: number, margin?: number` | `` | Area of interest: a rectangle (corners), with a margin for known entities (default 0). |
+| `:own` | `id?: integer` | `` | The client's own entity: always in view and first under a budget. |
+| `:set_budget` | `bytes: integer` | `` | Bytes of entities per snapshot (0 = no limit). The own entity always goes. |
+| `:snapshot` | `header?: table, force?: boolean` | `string?` | The snapshot for this client as MessagePack bytes (send with moon.net.send_packed): header's entries plus ents / gone / out / seq / full. nil when nothing changed (unless force). |
+| `:ack` | `seq: integer` | `boolean` | Acked views: the client received the snapshot with this seq. false when it is unknown or too old (64 snapshots). |
+| `:reset` | `` | `` | Forget what the client has: the next snapshot is full (a reconnect). |
+| `:knows` | `id: integer` | `boolean` | The client has this entity (acked views: acknowledged). |
+| `:stats` | `` | `{known: integer, pending: integer, bytes: integer, ents: integer}` | Entities the client has, changed entities waiting for budget, size and entity count of the last snapshot. |
+
 ## moon.http
 
 | function | params | returns | description |
